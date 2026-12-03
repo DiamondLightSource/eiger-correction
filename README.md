@@ -100,6 +100,16 @@ edge RMS, held-out overlap, integrity, raw audit and warning count) and groups t
 validation results and JPEG gallery by point. Stage names and warnings are
 prefixed with the point label. A failure in any point fails the run.
 
+**Beam dropouts.** Before any processing, the no-beam check (`--min-beam-counts`)
+runs on each point's own frames rather than once on the whole scan. A point with
+no beam is skipped, not failed: it gets status `skipped_no_beam` and a warning,
+and has no per-point directory, XY files or NXentry. It keeps its row in the
+`summary` datasets as all NaN, so the setpoint axis stays complete, and it is
+listed in the `skipped_data_points` attribute (root) and the `skipped_points`
+attribute (`summary`). The run then ends `completed_with_warnings` (exit 0).
+Only when every point lacks beam does the run fail, with `NoBeamError` in the
+`inputs` stage.
+
 
 [notebooks/extract_eiger_corrections.ipynb](notebooks/extract_eiger_corrections.ipynb)
 runs the same two-stage extraction step by step with the package functions, showing

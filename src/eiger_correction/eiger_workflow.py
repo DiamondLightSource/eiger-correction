@@ -191,7 +191,14 @@ def load_scan(
 
 
 class NoBeamError(ValueError):
-    """The detector frames hold no diffracted beam (shutter closed, beam off)."""
+    """The detector frames hold no diffracted beam (shutter closed, beam off).
+
+    ``summary`` holds the sampled-frame statistics when they were measured.
+    """
+
+    def __init__(self, message: str, summary: Payload | None = None) -> None:
+        super().__init__(message)
+        self.summary = summary
 
 
 # Mean counts per valid pixel per frame below which a frame is treated as dark.
@@ -257,7 +264,8 @@ def check_beam(
             f"{picks.size} sampled frames is below {min_counts_per_pixel:g} "
             f"(median I0 {float(np.median(scan.i0)):.3g}). Check whether the "
             "shutter was open and the beam was on during this scan; use "
-            "--min-beam-counts 0 to skip this check."
+            "--min-beam-counts 0 to skip this check.",
+            summary,
         )
     return summary
 
