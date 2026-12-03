@@ -9,7 +9,7 @@ import platform
 import sys
 import tempfile
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -173,6 +173,15 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--angle-tolerance", type=float, default=0.001)
     result.add_argument(
+        "--min-beam-counts",
+        type=float,
+        default=1e-3,
+        help=(
+            "Fail if the median sampled frame has fewer mean counts per pixel "
+            "than this (no beam); 0 disables the check"
+        ),
+    )
+    result.add_argument(
         "--saturation",
         type=float,
         default=1e7,
@@ -324,6 +333,8 @@ def check_arguments(args: argparse.Namespace) -> None:
             raise ValueError(f"{name} must be finite and positive")
     if not np.isfinite(args.angle_tolerance) or args.angle_tolerance < 0:
         raise ValueError("angle_tolerance must be finite and nonnegative")
+    if not np.isfinite(args.min_beam_counts) or args.min_beam_counts < 0:
+        raise ValueError("min_beam_counts must be finite and nonnegative")
     if args.q_max is not None and (not np.isfinite(args.q_max) or args.q_max <= 0):
         raise ValueError("q_max must be None or finite and positive (A^-1)")
     if not np.isfinite(args.polarization) or not -1 <= args.polarization <= 1:
@@ -602,6 +613,8 @@ def save_xy(
 # and therefore the stage-1 common profile, changes between points.
 POINT_AXIS_PATH = "entry/fastcs_eiger/blower-temperature"
 POINT_AXIS_NAME = "blower-temperature"
+# Data-point status when its frames show no beam; the point is not processed.
+SKIPPED_NO_BEAM = "skipped_no_beam"
 COLLECTION_SPECIFICATION_PATH = "entry/plan_metadata/collection_specification"
 # Allowed difference between recorded motor 2theta and the planned 2theta when
 # assigning frames to data points from the collection specification.
@@ -746,6 +759,36 @@ def find_data_points(
             measured_max=float(finite.max()) if finite.size else None,
         )
     return points
+
+
+def check_point_beams(
+    args: argparse.Namespace, raw: Scan, points: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Run the no-beam check on each data point's own frames.
+
+    Returns one ``{"summary", "no_beam"}`` result per point; ``no_beam`` is the
+    NoBeamError message for a dark point (to be skipped) and None otherwise.
+    Raises NoBeamError only when no point has beam.
+    """
+    import eiger_correction.eiger_workflow as workflow
+
+    results: list[dict[str, Any]] = []
+    for point in points:
+        subset = workflow.subset_scan(raw, np.arange(point["start"], point["stop"]))
+        try:
+            summary = workflow.check_beam(
+                subset, args.min_beam_counts, saturation=args.saturation
+            )
+        except workflow.NoBeamError as error:
+            results.append({"summary": error.summary, "no_beam": str(error)})
+        else:
+            results.append({"summary": summary, "no_beam": None})
+    if all(result["no_beam"] is not None for result in results):
+        raise workflow.NoBeamError(
+            f"No beam in any of the {len(points)} data points; "
+            f"{points[0]['label']}: {results[0]['no_beam']}"
+        )
+    return results
 
 
 class PointContext:
@@ -1204,18 +1247,24 @@ def common_output_range(
 
 
 def write_stacked_summary(
-    path: Path, points: Sequence[Mapping[str, Any]]
+    path: Path,
+    points: Sequence[Mapping[str, Any]],
+    skipped: Collection[str] = (),
 ) -> dict[str, Any]:
     """Add a 2D [data point, radial bin] final-intensity dataset per grid.
 
     Each row is that point's final diffraction pattern exactly as exported to
     its XY file; bins the XY omits as unsupported are NaN here. Every point must
     share the same grid (no regridding or interpolation). Uncertainties and
-    accumulators stay in the per-point entries.
+    accumulators stay in the per-point entries. Points in ``skipped`` (no beam)
+    have no entry and are whole NaN rows, so the point axis stays complete.
     """
     import eiger_correction.eiger_workflow as workflow
 
     labels = [str(point["label"]) for point in points]
+    present = [label for label in labels if label not in skipped]
+    if not present:
+        raise ValueError("No processed data points to stack")
     setpoints = [point["setpoint"] for point in points]
     measured = np.array(
         [
@@ -1237,32 +1286,45 @@ def write_stacked_summary(
         "entry": SUMMARY_ENTRY,
         "point_axis": primary,
         "datasets": {},
+        "skipped_points": [label for label in labels if label in skipped],
     }
     with h5py.File(path, "r+") as file:
         entry = file.create_group(SUMMARY_ENTRY)
         entry.attrs["NX_class"] = "NXentry"
         entry.attrs["default"] = "merged_q"
-        entry.attrs["description"] = (
+        description = (
             "Final diffraction patterns stacked as [data point, radial bin]; "
             "rows equal the per-point XY intensities, NaN where unsupported"
         )
+        if summary["skipped_points"]:
+            entry.attrs["skipped_points"] = summary["skipped_points"]
+            description += "; skipped (no beam) points are NaN rows"
+        entry.attrs["description"] = description
         for name, axis_name in (
             ("merged_q", "q_angstrom"),
             ("merged_2theta", "two_theta_deg"),
         ):
-            sources = [workflow.h5_group(file, f"{label}/{name}") for label in labels]
-            axis = workflow.h5_dataset(sources[0], axis_name)[()]
-            for label, source in zip(labels, sources, strict=True):
+            sources = {
+                label: workflow.h5_group(file, f"{label}/{name}") for label in present
+            }
+            reference = sources[present[0]]
+            axis = workflow.h5_dataset(reference, axis_name)[()]
+            for label, source in sources.items():
                 if not np.array_equal(workflow.h5_dataset(source, axis_name)[()], axis):
                     raise ValueError(
-                        f"{label}/{name} grid differs from {labels[0]}; "
+                        f"{label}/{name} grid differs from {present[0]}; "
                         "cannot stack data points"
                     )
             group = entry.create_group(name)
             group.create_dataset(axis_name, data=axis)
-            group[axis_name].attrs.update(dict(sources[0][axis_name].attrs))
+            group[axis_name].attrs.update(dict(reference[axis_name].attrs))
             intensity = np.stack(
-                [workflow.h5_dataset(source, "intensity")[()] for source in sources]
+                [
+                    workflow.h5_dataset(sources[label], "intensity")[()]
+                    if label in sources
+                    else np.full(axis.shape, np.nan)
+                    for label in labels
+                ]
             )
             group.create_dataset(
                 "intensity", data=intensity, compression="gzip", shuffle=True
@@ -1327,6 +1389,17 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                         "overlay omitted."
                     )
         points = find_data_points(raw.path, raw.angles, args.angle_tolerance)
+        # Single sweep: one whole-scan check. Multi-point: check each point, so
+        # a beam dropout skips only the affected points.
+        beam_check: dict[str, Any] | None = None
+        point_beams: list[dict[str, Any]] | None = None
+        if args.min_beam_counts > 0:
+            if points is None:
+                beam_check = workflow.check_beam(
+                    raw, args.min_beam_counts, saturation=args.saturation
+                )
+            else:
+                point_beams = check_point_beams(args, raw, points)
         azimuth = workflow.validate_azimuth_range(
             None if args.all_azimuths else args.azimuth_range
         )
@@ -1366,6 +1439,7 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
             **geometry_provenance,
             "raw_frames": len(raw.angles),
             "azimuth_range_deg": azimuth,
+            "beam_check": beam_check,
         }
         if points is not None:
             record.data["inputs"]["data_point_axis"] = POINT_AXIS_NAME
@@ -1392,6 +1466,16 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                 | {"status": "pending"}
                 for point in points
             ]
+            for data, beam in zip(
+                record.data["data_points"], point_beams or [], strict=False
+            ):
+                data["beam_check"] = beam["summary"]
+                if beam["no_beam"] is not None:
+                    data["status"] = SKIPPED_NO_BEAM
+                    data["warnings"] = [beam["no_beam"]]
+                    record.data["warnings"].append(
+                        f"{data['label']}: skipped. {beam['no_beam']}"
+                    )
 
     if points is None:
         process_point(
@@ -1416,14 +1500,23 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
         }
         return
 
-    # One pattern file holds every data point as its own NXentry.
+    skipped = {
+        data["label"]
+        for data in record.data["data_points"]
+        if data["status"] == SKIPPED_NO_BEAM
+    }
+    # One pattern file holds every processed data point as its own NXentry.
     combined = directory / "patterns.h5"
     with h5py.File(combined, "x") as target:
         target.attrs["schema"] = "eiger_processed_multi_point_v1"
         target.attrs["source_scan"] = str(raw.path)
         target.attrs["data_point_axis"] = POINT_AXIS_NAME
         target.attrs["data_points"] = len(points)
-        target.attrs["default"] = points[0]["label"]
+        target.attrs["default"] = next(
+            point["label"] for point in points if point["label"] not in skipped
+        )
+        if skipped:
+            target.attrs["skipped_data_points"] = sorted(skipped)
     with record.stage("common_output_range"):
         output_range = common_output_range(raw, geometry, args, azimuth, q_max)
         record.data["output_theta_range_deg"] = output_range
@@ -1431,6 +1524,8 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
     point_records: list[dict[str, Any]] = record.data["data_points"]
     for point, data in zip(points, point_records, strict=True):
         label = point["label"]
+        if label in skipped:
+            continue
         data["status"] = "running"
         point_directory = directory / label
         point_directory.mkdir(exist_ok=False)
@@ -1470,6 +1565,8 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                 outputs[f"{label}_{key}"] = value
         del output
     with record.stage("stacked_summary"):
-        record.data["stacked_patterns"] = write_stacked_summary(combined, points)
+        record.data["stacked_patterns"] = write_stacked_summary(
+            combined, points, skipped
+        )
     outputs["log"] = "run.log"
     record.data["outputs"] = outputs

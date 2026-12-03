@@ -311,6 +311,110 @@ class MultiPointExtractionTests(synthetic.TemporaryCase):
         self.assertFalse(list(directory.glob(".pattern_*")))
         self.assertIn("FAILED", (directory / "report.md").read_text())
 
+    def dark_points(self, stack, dark):
+        """Make check_beam report no beam for the data points in ``dark``."""
+        self.multi_point(stack)
+        check = cast(MagicMock, workflow.check_beam)
+
+        def beam(scan, *args, **kwargs):
+            point = int(scan.source_frames[0]) // 8  # 8 frames per point
+            summary = {"median_counts_per_pixel": 0.0 if point in dark else 100.0}
+            if point in dark:
+                raise workflow.NoBeamError("No beam: synthetic", summary)
+            return summary
+
+        check.side_effect = beam
+        return check
+
+    def test_point_without_beam_is_skipped_and_others_complete(self):
+        directory = self.root / "blower_dark_first"
+        labels = ["point_01_50C", "point_02_100C"]
+        with ExitStack() as stack:
+            check = self.dark_points(stack, {0})
+            code = cli_main.main(self.argv(directory, "--validation", "basic"))
+            aggregate = cast(MagicMock, workflow.aggregate_equal_angle_frames)
+            sources = [call.args[0].source_frames for call in aggregate.call_args_list]
+            checked = [call.args[0].source_frames for call in check.call_args_list]
+        report = strict_json(directory / "report.json")
+        self.assertEqual(code, 0, report.get("error", {}).get("traceback"))
+        self.assertEqual(report["status"], "completed_with_warnings")
+        # One check per point on its own frames, no whole-scan check.
+        self.assertEqual(
+            [c.tolist() for c in checked], [list(range(8)), list(range(8, 16))]
+        )
+        self.assertIsNone(report["inputs"]["beam_check"])
+        # Only the point with beam is processed.
+        self.assertEqual([s.tolist() for s in sources], [list(range(8, 16))])
+        points = report["data_points"]
+        self.assertEqual(
+            [p["status"] for p in points], ["skipped_no_beam", "completed"]
+        )
+        self.assertEqual(points[0]["beam_check"], {"median_counts_per_pixel": 0.0})
+        self.assertEqual(points[0]["warnings"], ["No beam: synthetic"])
+        self.assertEqual(points[1]["beam_check"], {"median_counts_per_pixel": 100.0})
+        self.assertIn("point_01_50C: skipped. No beam: synthetic", report["warnings"])
+        self.assertFalse(any(s.startswith("point_01_50C/") for s in report["stages"]))
+        self.assertFalse((directory / labels[0]).exists())
+        self.assertTrue((directory / labels[1]).is_dir())
+        self.assertFalse(list(directory.glob("point_01_50C_*.xy")))
+        self.assertEqual(report["stacked_patterns"]["skipped_points"], [labels[0]])
+        with h5py.File(directory / "patterns.h5", "r") as target:
+            self.assertEqual(sorted(target), [labels[1], "summary"])
+            self.assertEqual(target.attrs["default"], "summary")
+            self.assertEqual(target.attrs["data_points"], 2)
+            self.assertEqual(
+                np.asarray(target.attrs["skipped_data_points"]).tolist(), [labels[0]]
+            )
+            summary = h5_group(target, "summary")
+            self.assertEqual(
+                np.asarray(summary.attrs["skipped_points"]).tolist(), [labels[0]]
+            )
+            for name in ("merged_q", "merged_2theta"):
+                stacked = h5_group(summary, name)
+                intensity = h5_dataset(stacked, "intensity")[()]
+                self.assertEqual(intensity.shape[0], 2)
+                # The skipped point keeps its row (and setpoint) as all-NaN.
+                self.assertTrue(np.all(np.isnan(intensity[0])))
+                np.testing.assert_array_equal(
+                    intensity[1],
+                    h5_dataset(target, f"{labels[1]}/{name}/intensity")[()],
+                )
+                np.testing.assert_array_equal(
+                    h5_dataset(stacked, "setpoint")[()], [50.0, 100.0]
+                )
+        text = (directory / "report.md").read_text()
+        self.assertIn("skipped_no_beam", text)
+        self.assertIn("COMPLETED WITH WARNINGS", text)
+
+    def test_no_beam_in_any_point_fails_in_inputs(self):
+        directory = self.root / "blower_all_dark"
+        with ExitStack() as stack:
+            self.dark_points(stack, {0, 1})
+            code = cli_main.main(self.argv(directory, "--validation", "basic"))
+            cast(MagicMock, workflow.aggregate_equal_angle_frames).assert_not_called()
+        self.assertEqual(code, 1)
+        report = strict_json(directory / "report.json")
+        self.assertEqual(report["error"]["type"], "NoBeamError")
+        self.assertIn("No beam in any of the 2 data points", report["error"]["message"])
+        self.assertEqual(report["stages"]["inputs"]["status"], "failed")
+        self.assertFalse((directory / "patterns.h5").exists())
+        self.assertFalse(list(directory.glob("point_*")))
+
+    def test_disabled_check_processes_every_point(self):
+        directory = self.root / "blower_unchecked"
+        with ExitStack() as stack:
+            check = self.dark_points(stack, {0, 1})
+            code = cli_main.main(
+                self.argv(directory, "--validation", "basic", "--min-beam-counts", "0")
+            )
+            check.assert_not_called()
+        self.assertEqual(code, 0)
+        report = strict_json(directory / "report.json")
+        self.assertEqual(
+            [p["status"] for p in report["data_points"]], ["completed"] * 2
+        )
+        self.assertNotIn("beam_check", report["data_points"][0])
+
 
 class DataPointReportTests(unittest.TestCase):
     def test_per_point_tables_and_galleries(self):
