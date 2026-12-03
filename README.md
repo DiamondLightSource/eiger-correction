@@ -157,6 +157,7 @@ them. If the detector file is absent, frames are read from
 | Final Q range | 0 to NeXus Q maximum, or unmasked pyFAI maximum | `--q-max` (Å⁻¹) |
 | Angle grouping tolerance | 0.001° | `--angle-tolerance`; zero means exact repeats |
 | Raw saturation threshold | 10⁷ | `--saturation` |
+| No-beam threshold | 10⁻³ mean counts/pixel/frame (median of 32 sampled frames) | `--min-beam-counts`; zero disables |
 | Overlap support | 100 pixel weight, 20 shared bins | `--overlap-min-pixels`, `--overlap-min-bins` |
 | Overlap fractional floor | 0.003 | `--overlap-floor` |
 | Diagnostic scattering interval | 30–80° | `--diagnostic-range LOW HIGH` |
@@ -273,7 +274,9 @@ subtraction, additive offset, Q-dependent scale or new fit model was introduced.
 ## Validation strategy
 
 **Every run (`--validation basic` or stronger):** check input shape/metadata,
-positive I0, complete grouping/mean-angle/summed-I0 identities, vertical geometry,
+positive I0, that the detector saw beam (a scan whose median sampled frame is
+below `--min-beam-counts` fails in the `inputs` stage with `NoBeamError`; I0 is
+not used for this because its offset makes it unreliable), complete grouping/mean-angle/summed-I0 identities, vertical geometry,
 constant-pattern physical normalization, fit support, connected overlap graph,
 positive finite gains, mean-log gauge, invariant signal/variance/pixel counts,
 correct normalization-only scale application, accumulator conservation, and

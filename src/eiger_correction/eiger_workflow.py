@@ -165,7 +165,8 @@ def load_scan(
         )
     if not np.all(np.isfinite(angles)) or not np.all(np.isfinite(i0) & (i0 > 0)):
         raise ValueError(
-            "Angles must be finite and every I0 must be finite and positive"
+            "Angles must be finite and every I0 must be finite and positive "
+            "(I0 at or below zero usually means there was no beam)"
         )
     if material != "CdTe" or energy <= 0 or thickness <= 0:
         raise ValueError(
@@ -187,6 +188,78 @@ def load_scan(
         wavelength,
         (shape[1], shape[2]),
     )
+
+
+class NoBeamError(ValueError):
+    """The detector frames hold no diffracted beam (shutter closed, beam off)."""
+
+
+# Mean counts per valid pixel per frame below which a frame is treated as dark.
+# Surveyed i15-1 2026 scans: beam-off scans sit near 1e-5 (single noise counts),
+# while real 2theta sweeps are >= 0.3 and typically 30-400. I0 is not used
+# because its amplifier offset and gain make it unreliable as a beam indicator.
+MIN_BEAM_COUNTS_PER_PIXEL = 1e-3
+
+
+def check_beam(
+    scan: Scan,
+    min_counts_per_pixel: float = MIN_BEAM_COUNTS_PER_PIXEL,
+    sample_frames: int = 32,
+    saturation: float = 1e7,
+) -> Payload:
+    """Fail fast when the detector saw no beam, before any expensive stage.
+
+    Reads up to ``sample_frames`` evenly spaced frames and computes each one's
+    mean counts per valid pixel (native mask, negative, nonfinite and saturated
+    values excluded). If the median frame is below ``min_counts_per_pixel``,
+    most of the scan is dark and :class:`NoBeamError` is raised.
+    """
+    if not np.isfinite(min_counts_per_pixel) or min_counts_per_pixel <= 0:
+        raise ValueError("min_counts_per_pixel must be finite and positive")
+    if sample_frames < 1:
+        raise ValueError("sample_frames must be positive")
+    if not np.isfinite(saturation) or saturation <= 0:
+        raise ValueError("saturation must be finite and positive")
+    sources = source_frame_indices(scan)
+    if sources.size == 0:
+        raise ValueError("Scan has no frames")
+    picks = np.unique(
+        np.linspace(0, sources.size - 1, min(sources.size, sample_frames)).astype(
+            np.intp
+        )
+    )
+    means = np.empty(picks.size)
+    with h5py.File(scan.detector_path, "r") as file:
+        data = h5_dataset(file, scan.detector_dataset)
+        for position, pick in enumerate(picks):
+            frame = np.asarray(data[int(sources[pick])], dtype=np.float64)
+            valid = (
+                ~scan.native_mask
+                & np.isfinite(frame)
+                & (frame >= 0)
+                & (frame < saturation)
+            )
+            if not valid.any():
+                raise ValueError(f"Frame {int(sources[pick])} has no valid pixels")
+            means[position] = frame[valid].mean()
+    median = float(np.median(means))
+    summary: Payload = {
+        "sampled_frames": int(picks.size),
+        "median_counts_per_pixel": median,
+        "min_counts_per_pixel": float(means.min()),
+        "max_counts_per_pixel": float(means.max()),
+        "threshold_counts_per_pixel": float(min_counts_per_pixel),
+        "dark_frame_fraction": float(np.mean(means < min_counts_per_pixel)),
+    }
+    if median < min_counts_per_pixel:
+        raise NoBeamError(
+            f"No beam: median {median:.3g} counts per pixel per frame over "
+            f"{picks.size} sampled frames is below {min_counts_per_pixel:g} "
+            f"(median I0 {float(np.median(scan.i0)):.3g}). Check whether the "
+            "shutter was open and the beam was on during this scan; use "
+            "--min-beam-counts 0 to skip this check."
+        )
+    return summary
 
 
 def aggregate_equal_angle_frames(

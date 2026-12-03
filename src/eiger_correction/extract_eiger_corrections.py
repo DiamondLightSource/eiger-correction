@@ -173,6 +173,15 @@ def parser() -> argparse.ArgumentParser:
     )
     result.add_argument("--angle-tolerance", type=float, default=0.001)
     result.add_argument(
+        "--min-beam-counts",
+        type=float,
+        default=1e-3,
+        help=(
+            "Fail if the median sampled frame has fewer mean counts per pixel "
+            "than this (no beam); 0 disables the check"
+        ),
+    )
+    result.add_argument(
         "--saturation",
         type=float,
         default=1e7,
@@ -324,6 +333,8 @@ def check_arguments(args: argparse.Namespace) -> None:
             raise ValueError(f"{name} must be finite and positive")
     if not np.isfinite(args.angle_tolerance) or args.angle_tolerance < 0:
         raise ValueError("angle_tolerance must be finite and nonnegative")
+    if not np.isfinite(args.min_beam_counts) or args.min_beam_counts < 0:
+        raise ValueError("min_beam_counts must be finite and nonnegative")
     if args.q_max is not None and (not np.isfinite(args.q_max) or args.q_max <= 0):
         raise ValueError("q_max must be None or finite and positive (A^-1)")
     if not np.isfinite(args.polarization) or not -1 <= args.polarization <= 1:
@@ -1310,6 +1321,11 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
         geometry, geometry_provenance = load_geometry(args.scan, args.geometry)
         record.data["inputs"] = {"scan": args.scan.resolve(), **geometry_provenance}
         raw = workflow.load_scan(args.scan, args.detector, args.monitor, args.metadata)
+        beam_check = (
+            workflow.check_beam(raw, args.min_beam_counts, saturation=args.saturation)
+            if args.min_beam_counts > 0
+            else None
+        )
         q_max, q_max_source = resolve_q_max(args.scan, args.q_max)
         record.data["output_q_max_angstrom_inverse"] = q_max
         record.data["output_q_max_source"] = q_max_source
@@ -1366,6 +1382,7 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
             **geometry_provenance,
             "raw_frames": len(raw.angles),
             "azimuth_range_deg": azimuth,
+            "beam_check": beam_check,
         }
         if points is not None:
             record.data["inputs"]["data_point_axis"] = POINT_AXIS_NAME

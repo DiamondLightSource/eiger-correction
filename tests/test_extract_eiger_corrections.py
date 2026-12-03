@@ -133,8 +133,10 @@ class ArgumentTests(TemporaryCase):
         self.assertEqual(args.q_step_size, 0.025)
         self.assertEqual(args.two_theta_step_size, 0.025)
         self.assertIsNone(args.q_max)
+        self.assertEqual(args.min_beam_counts, workflow.MIN_BEAM_COUNTS_PER_PIXEL)
         for values in (
             {"q_max": None, "angle_tolerance": 0.0, "polarization": -1.0},
+            {"min_beam_counts": 0.0},
             {"q_max": 40.0, "polarization": 1.0},
         ):
             with self.subTest(values=values):
@@ -181,6 +183,7 @@ class ArgumentTests(TemporaryCase):
             "overlap_min_pixels": [0, -1, np.inf, np.nan],
             "overlap_floor": [0, -1, np.inf, np.nan],
             "angle_tolerance": [-1, np.inf, np.nan],
+            "min_beam_counts": [-1, np.inf, np.nan],
             "q_max": [0, -1, np.inf, np.nan],
             "polarization": [-1.01, 1.01, np.inf, np.nan],
         }
@@ -835,6 +838,7 @@ class SyntheticExtractionTests(TemporaryCase):
         }
         mocks = {
             "load_scan": {"return_value": raw},
+            "check_beam": {"return_value": {"median_counts_per_pixel": 100.0}},
             "aggregate_equal_angle_frames": {"side_effect": aggregate},
             "PhysicalModel": {"return_value": model},
             "detector_layout": {
@@ -865,6 +869,46 @@ class SyntheticExtractionTests(TemporaryCase):
             )
         )
         return unity, fit
+
+    def test_no_beam_fails_in_inputs_stage_before_aggregation(self):
+        directory = self.root / "no_beam"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            check = cast(MagicMock, workflow.check_beam)
+            check.side_effect = workflow.NoBeamError("No beam: synthetic")
+            code = cli_main.main(self.argv(directory))
+            cast(MagicMock, workflow.aggregate_equal_angle_frames).assert_not_called()
+        self.assertEqual(code, 1)
+        report = strict_json(directory / "report.json")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(report["error"]["type"], "NoBeamError")
+        self.assertIn("No beam", report["error"]["message"])
+        self.assertEqual(report["stages"]["inputs"]["status"], "failed")
+        self.assertNotIn("aggregation", report["stages"])
+
+    def run_beam_check(self, *options):
+        directory = self.root / "beam"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            code = cli_main.main(
+                self.argv(directory, "--validation", "basic", *options)
+            )
+            self.assertEqual(code, 0, (directory / "run.log").read_text())
+            check = cast(MagicMock, workflow.check_beam)
+        return check, strict_json(directory / "report.json")
+
+    def test_beam_check_summary_is_recorded(self):
+        check, report = self.run_beam_check()
+        check.assert_called_once()
+        self.assertEqual(check.call_args.args[1], workflow.MIN_BEAM_COUNTS_PER_PIXEL)
+        self.assertEqual(
+            report["inputs"]["beam_check"], {"median_counts_per_pixel": 100.0}
+        )
+
+    def test_beam_check_can_be_disabled(self):
+        check, report = self.run_beam_check("--min-beam-counts", "0")
+        check.assert_not_called()
+        self.assertIsNone(report["inputs"]["beam_check"])
 
     def test_output_crop_does_not_change_scale_integration(self):
         directory = self.root / "cropped"
