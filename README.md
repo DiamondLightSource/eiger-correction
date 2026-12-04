@@ -163,6 +163,7 @@ them. If the detector file is absent, frames are read from
 | Detector-fit Q interval | 10–40 Å⁻¹ | `--fit-q-range LOW HIGH` |
 | Fit and final Q target step | 0.025 Å⁻¹ | `--q-step-size` |
 | Fit iterations | 10 | `--iterations` |
+| Pixel log-gain bound | ±0.5 | `--pixel-gain-clip` |
 | Processing and final 2theta target step | 0.025° | `--two-theta-step-size` |
 | Final Q range | 0 to NeXus Q maximum, or unmasked pyFAI maximum | `--q-max` (Å⁻¹) |
 | Angle grouping tolerance | 0.001° | `--angle-tolerance`; zero means exact repeats |

@@ -640,10 +640,20 @@ def fit_response(
     minimum_observations: int = 8,
     shrink_weight: float = 300.0,
     frame_prior_sigma: float = 0.01,
+    pixel_gain_clip: float = 0.5,
 ) -> Payload:
+    """Fit per-pixel, per-sensor and per-frame log gains to cached observations.
+
+    ``pixel_gain_clip`` bounds each pixel's fitted log gain. Pixels whose true
+    response lies beyond the bound keep a large residual, are repeatedly rejected
+    and end up flagged bad, so the bound must exceed the real pixel spread
+    (about 6% sigma with heavy tails at 40 keV, where +-0.15 flagged ~3000 pixels).
+    """
     indices = np.asarray(indices, dtype=int)
     if len(indices) < 2 or any(int(index) not in cache for index in indices):
         raise ValueError("Invalid fit positions")
+    if not np.isfinite(pixel_gain_clip) or pixel_gain_clip <= 0:
+        raise ValueError("pixel_gain_clip must be finite and positive")
     shape = sensor_ids.shape
     sensors_flat = sensor_ids.ravel()
     pixel_log = np.zeros(sensor_ids.size)
@@ -725,7 +735,9 @@ def fit_response(
         usable = observations >= minimum_observations
         pixel_log[:] = 0
         pixel_log[usable] = np.clip(
-            pixel_sum[usable] / (pixel_weight[usable] + shrink_weight), -0.15, 0.15
+            pixel_sum[usable] / (pixel_weight[usable] + shrink_weight),
+            -pixel_gain_clip,
+            pixel_gain_clip,
         )
         for sensor_index in range(8):
             selected = usable & (sensors_flat == sensor_index)

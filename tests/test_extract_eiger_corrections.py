@@ -179,6 +179,7 @@ class ArgumentTests(TemporaryCase):
             "overlap_min_bins": [0],
             "jpeg_dpi": [0],
             "saturation": [0, -1, np.inf, np.nan],
+            "pixel_gain_clip": [0, -1, np.inf, np.nan],
             "density": [0, -1, np.inf, np.nan],
             "overlap_min_pixels": [0, -1, np.inf, np.nan],
             "overlap_floor": [0, -1, np.inf, np.nan],
@@ -904,6 +905,30 @@ class SyntheticExtractionTests(TemporaryCase):
         self.assertEqual(
             report["inputs"]["beam_check"], {"median_counts_per_pixel": 100.0}
         )
+
+    def run_fit_clip(self, *options):
+        directory = self.root / "clip"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            code = cli_main.main(
+                self.argv(directory, "--validation", "basic", *options)
+            )
+            self.assertEqual(code, 0, (directory / "run.log").read_text())
+            calls = cast(MagicMock, workflow.fit_response).call_args_list
+        self.assertTrue(calls)
+        return {call.kwargs["pixel_gain_clip"] for call in calls}, strict_json(
+            directory / "report.json"
+        )
+
+    def test_pixel_gain_clip_defaults_to_half(self):
+        clips, report = self.run_fit_clip()
+        self.assertEqual(clips, {0.5})
+        self.assertEqual(report["arguments"]["pixel_gain_clip"], 0.5)
+
+    def test_pixel_gain_clip_reaches_every_detector_fit(self):
+        clips, report = self.run_fit_clip("--pixel-gain-clip", "0.3")
+        self.assertEqual(clips, {0.3})
+        self.assertEqual(report["arguments"]["pixel_gain_clip"], 0.3)
 
     def test_beam_check_can_be_disabled(self):
         check, report = self.run_beam_check("--min-beam-counts", "0")

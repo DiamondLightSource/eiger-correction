@@ -187,6 +187,15 @@ def parser() -> argparse.ArgumentParser:
         default=1e7,
         help="Raw-frame rejection threshold (not applied to valid sums)",
     )
+    result.add_argument(
+        "--pixel-gain-clip",
+        type=float,
+        default=0.5,
+        help=(
+            "Bound on each pixel's fitted log gain; pixels needing more are "
+            "flagged bad. Must exceed the real pixel spread (wider at 40 keV)"
+        ),
+    )
     result.add_argument("--polarization", type=float, default=0.95)
     result.add_argument(
         "--density", type=float, default=6.2, help="CdTe density in g/cm^3"
@@ -323,6 +332,7 @@ def check_arguments(args: argparse.Namespace) -> None:
             raise ValueError(f"{name} must be positive")
     for name in (
         "saturation",
+        "pixel_gain_clip",
         "density",
         "overlap_min_pixels",
         "overlap_floor",
@@ -906,6 +916,7 @@ def process_point(
             "minimum_observations": 8,
             "shrink_weight": 300.0,
             "frame_prior_sigma": 0.01,
+            "pixel_gain_clip": args.pixel_gain_clip,
         }
         settings = {
             **options,

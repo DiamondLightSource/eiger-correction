@@ -194,6 +194,52 @@ class FitResponseTests(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(fit["combined_divisor"])))
         self.assertTrue(np.all(fit["combined_divisor"] > 0))
 
+    def strong_pixel_cache(self, sensor_ids, pixel_log):
+        # Shift bins per frame so pixel gains are separable from the profile.
+        base_bins = np.tile(np.arange(16), 8)
+        pixels = np.arange(sensor_ids.size)
+        return {
+            index: {
+                "pixels": pixels,
+                "bins": (base_bins + index) % 16,
+                "counts": np.exp(7.0 + pixel_log) - 0.5,
+                "log_norm": np.zeros(pixels.size),
+            }
+            for index in range(10)
+        }
+
+    def test_pixel_gain_clip_bounds_fit_and_flags_truncated_pixels(self):
+        sensor_ids = np.broadcast_to(np.arange(8)[:, None], (8, 16)).copy()
+        pixel_log = np.zeros(sensor_ids.size)
+        pixel_log[5] = 0.3  # a real 35% high-response pixel
+        cache = self.strong_pixel_cache(sensor_ids, pixel_log)
+        fits = {}
+        for clip in (0.15, 0.5):
+            with patch("builtins.print"):
+                fits[clip] = workflow.fit_response(
+                    cache,
+                    np.arange(10),
+                    sensor_ids,
+                    frame_count=10,
+                    npt=16,
+                    iterations=10,
+                    pixel_gain_clip=clip,
+                )
+        wide = fits[0.5]
+        self.assertFalse(wide["bad_pixel_mask"].any())
+        combined = np.log(wide["combined_divisor"]).ravel()
+        self.assertAlmostEqual(combined[5] - np.median(combined[:16]), 0.3, delta=0.02)
+        self.assertTrue(fits[0.15]["bad_pixel_mask"].ravel()[5])
+
+    def test_pixel_gain_clip_must_be_positive_and_finite(self):
+        sensor_ids = np.broadcast_to(np.arange(8)[:, None], (8, 16)).copy()
+        cache = self.strong_pixel_cache(sensor_ids, np.zeros(sensor_ids.size))
+        for clip in (0.0, -0.1, np.inf, np.nan):
+            with self.subTest(clip=clip), self.assertRaises(ValueError):
+                workflow.fit_response(
+                    cache, np.arange(10), sensor_ids, 10, npt=16, pixel_gain_clip=clip
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
