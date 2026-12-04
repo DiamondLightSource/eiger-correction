@@ -22,6 +22,7 @@ import h5py
 import numpy as np
 from numpy.typing import NDArray
 
+from eiger_correction import detector_health
 from eiger_correction.eiger_report import write_markdown_report
 
 if TYPE_CHECKING:
@@ -196,6 +197,31 @@ def parser() -> argparse.ArgumentParser:
             "flagged bad. Must exceed the real pixel spread (wider at 40 keV)"
         ),
     )
+    result.add_argument(
+        "--max-pixel-gain-sigma",
+        type=float,
+        default=None,
+        help=(
+            "Detector-health warning level for the fitted pixel log-gain spread; "
+            "default: energy band in --health-config"
+        ),
+    )
+    result.add_argument(
+        "--max-large-gain-pixels",
+        type=int,
+        default=None,
+        help=(
+            "Detector-health warning level for pixels needing |log gain| > "
+            f"{detector_health.LARGE_GAIN_LOG}; default: energy band in "
+            "--health-config"
+        ),
+    )
+    result.add_argument(
+        "--health-config",
+        type=Path,
+        default=None,
+        help="Detector-health warning-level TOML (default: packaged table)",
+    )
     result.add_argument("--polarization", type=float, default=0.95)
     result.add_argument(
         "--density", type=float, default=6.2, help="CdTe density in g/cm^3"
@@ -341,6 +367,10 @@ def check_arguments(args: argparse.Namespace) -> None:
     ):
         if not np.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             raise ValueError(f"{name} must be finite and positive")
+    for name in ("max_pixel_gain_sigma", "max_large_gain_pixels"):
+        value = getattr(args, name)
+        if value is not None and (not np.isfinite(value) or value <= 0):
+            raise ValueError(f"{name} must be None or finite and positive")
     if not np.isfinite(args.angle_tolerance) or args.angle_tolerance < 0:
         raise ValueError("angle_tolerance must be finite and nonnegative")
     if not np.isfinite(args.min_beam_counts) or args.min_beam_counts < 0:
@@ -1030,12 +1060,18 @@ def process_point(
                 cache, indices, sensors, len(scan.angles), **options
             )
             fit["q_range"] = fit_q_range
+            thresholds = record.data["detector_health_thresholds"]
+            health = detector_health.measure(fit, options["minimum_observations"])
             data["detector_fit"] = {
                 "sensor_gains": fit["sensor_gains"],
                 "bad_pixels": int(fit["bad_pixel_mask"].sum()),
                 "history": fit["history"],
                 "stage1_gains": fit["frame_gains"],
+                "health": health
+                | {"status": detector_health.status(health, thresholds)},
             }
+            for message in detector_health.assess(health, thresholds):
+                context.warn(message)
             del cache
         with context.stage("theta_integration"):
             theta_range = workflow.theta_range_for_scan(
@@ -1384,6 +1420,12 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
         record.data["inputs"] = {"scan": args.scan.resolve(), **geometry_provenance}
         raw = workflow.load_scan(args.scan, args.detector, args.monitor, args.metadata)
         q_max, q_max_source = resolve_q_max(args.scan, args.q_max)
+        record.data["detector_health_thresholds"] = detector_health.resolve_thresholds(
+            raw.energy_kev,
+            args.max_pixel_gain_sigma,
+            args.max_large_gain_pixels,
+            args.health_config,
+        )
         record.data["output_q_max_angstrom_inverse"] = q_max
         record.data["output_q_max_source"] = q_max_source
         # Tiny optional metadata read, not another detector-data pass.
@@ -1441,6 +1483,7 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                     "eiger_workflow.py",
                     "eiger_diagnostics.py",
                     "eiger_report.py",
+                    "detector_health.py",
                 )
             },
         }
