@@ -1,0 +1,37 @@
+# Detector-health warning levels for the EIGER2 CdTe stage-1 pixel fit, by
+# incident energy.
+#
+# The fitted per-pixel response (log gain, after the Dectris flat-field) is
+# summarised as
+#   pixel_gain_sigma    standard deviation of the log gain over usable pixels
+#   large_gain_pixels   number of usable pixels with |log gain| > 0.15
+# A healthy sensor has a narrow, stable spread. Trapped charge in the CdTe
+# broadens it; a warning is the cue to run an HV bias reset.
+#
+# Each [[band]] covers energy_kev = [low, high) in keV; bands must not overlap.
+# Omit a threshold (or the whole band) to disable that check. An energy that
+# falls in no band is reported as "no warning levels configured", not as a
+# warning. Command-line --max-pixel-gain-sigma / --max-large-gain-pixels
+# override the values found here.
+#
+# The spread is energy dependent: just above the Cd/Te K-edges (26.7/31.8 keV)
+# with a half-energy threshold the healthy spread is much wider than at 76 keV,
+# so each energy needs its own baseline.
+
+schema = 1
+
+[[band]]
+name = "76 keV"
+energy_kev = [70.0, 82.0]
+max_pixel_gain_sigma = 0.035
+max_large_gain_pixels = 1000
+# Provisional, from two scans on detector D036563:
+#   i15-1-102783 (healthy): sigma 0.021, 111 large-gain pixels
+#   i15-1-102273 (trapped charge suspected): sigma 0.048, 2241 large-gain pixels
+
+# [[band]]
+# name = "40 keV"
+# energy_kev = [36.0, 44.0]
+# No baseline yet. i15-1-102877 (health unknown) gave sigma 0.065 and about
+# 20000 large-gain pixels, mostly real pixel response at this energy.
+# Add levels once scans taken right after an HV bias reset are available.

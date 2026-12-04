@@ -179,6 +179,9 @@ class ArgumentTests(TemporaryCase):
             "overlap_min_bins": [0],
             "jpeg_dpi": [0],
             "saturation": [0, -1, np.inf, np.nan],
+            "pixel_gain_clip": [0, -1, np.inf, np.nan],
+            "max_pixel_gain_sigma": [0, -1, np.inf, np.nan],
+            "max_large_gain_pixels": [0, -1],
             "density": [0, -1, np.inf, np.nan],
             "overlap_min_pixels": [0, -1, np.inf, np.nan],
             "overlap_floor": [0, -1, np.inf, np.nan],
@@ -904,6 +907,101 @@ class SyntheticExtractionTests(TemporaryCase):
         self.assertEqual(
             report["inputs"]["beam_check"], {"median_counts_per_pixel": 100.0}
         )
+
+    def run_fit_clip(self, *options, log_gain=None):
+        directory = self.root / "clip"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            fitter = cast(MagicMock, workflow.fit_response)
+            if log_gain is not None:
+                fit = fitter.return_value
+                fit["pixel_divisor"] = np.exp(log_gain(fit["pixel_divisor"].shape))
+                fit["combined_divisor"] = fit["pixel_divisor"] * fit["sensor_divisor"]
+            code = cli_main.main(
+                self.argv(directory, "--validation", "basic", *options)
+            )
+            self.assertEqual(code, 0, (directory / "run.log").read_text())
+            calls = fitter.call_args_list
+        self.assertTrue(calls)
+        return {call.kwargs["pixel_gain_clip"] for call in calls}, strict_json(
+            directory / "report.json"
+        )
+
+    @staticmethod
+    def wide_log_gain(shape):
+        # Three pixels need more than +-0.15 log gain; the rest are unity.
+        values = np.zeros(shape)
+        values.flat[:3] = (0.3, -0.3, 0.4)
+        return values
+
+    def test_pixel_gain_clip_defaults_to_half(self):
+        clips, report = self.run_fit_clip()
+        self.assertEqual(clips, {0.5})
+        self.assertEqual(report["arguments"]["pixel_gain_clip"], 0.5)
+
+    def test_pixel_gain_clip_reaches_every_detector_fit(self):
+        clips, report = self.run_fit_clip("--pixel-gain-clip", "0.3")
+        self.assertEqual(clips, {0.3})
+        self.assertEqual(report["arguments"]["pixel_gain_clip"], 0.3)
+
+    def test_detector_health_is_reported_without_warning_by_default(self):
+        _, report = self.run_fit_clip(log_gain=self.wide_log_gain)
+        self.assertEqual(report["detector_fit"]["health"]["large_gain_pixels"], 3)
+        thresholds = report["detector_health_thresholds"]
+        self.assertEqual(thresholds["config"], "packaged:detector_health.toml")
+        self.assertFalse(
+            [m for m in report["warnings"] if m.startswith("Detector health")]
+        )
+        text = (self.root / "clip" / "report.md").read_text()
+        self.assertIn("## Detector health", text)
+        # Escaped pipes keep the header a single Markdown table cell.
+        self.assertIn("| Pixels with \\|log gain\\| > 0.15 |", text)
+
+    def test_detector_health_warning_from_command_line_level(self):
+        _, report = self.run_fit_clip(
+            "--max-large-gain-pixels", "2", log_gain=self.wide_log_gain
+        )
+        thresholds = report["detector_health_thresholds"]
+        self.assertEqual(thresholds["max_large_gain_pixels"], 2)
+        self.assertEqual(thresholds["max_large_gain_pixels_source"], "command line")
+        self.assertEqual(report["detector_fit"]["health"]["status"], "warning")
+        self.assertEqual(report["status"], "completed_with_warnings")
+        warnings = [m for m in report["warnings"] if m.startswith("Detector health")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("3 pixels", warnings[0])
+
+    def test_detector_health_levels_from_custom_config(self):
+        config = self.root / "levels.toml"
+        config.write_text(
+            'schema = 1\n[[band]]\nname = "everything"\n'
+            "energy_kev = [0.001, 1000.0]\nmax_pixel_gain_sigma = 1e-4\n"
+        )
+        _, report = self.run_fit_clip(
+            "--health-config", str(config), log_gain=self.wide_log_gain
+        )
+        thresholds = report["detector_health_thresholds"]
+        self.assertEqual(thresholds["band"], "everything")
+        self.assertEqual(thresholds["config"], str(config.resolve()))
+        self.assertIsNone(thresholds["max_large_gain_pixels"])
+        self.assertEqual(report["detector_fit"]["health"]["status"], "warning")
+        warnings = [m for m in report["warnings"] if m.startswith("Detector health")]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("spread", warnings[0])
+
+    def test_invalid_health_config_fails_the_inputs_stage(self):
+        config = self.root / "bad.toml"
+        config.write_text("schema = 99\n")
+        directory = self.root / "bad_config"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            code = cli_main.main(
+                self.argv(
+                    directory, "--validation", "basic", "--health-config", str(config)
+                )
+            )
+        self.assertEqual(code, 1)
+        report = strict_json(directory / "report.json")
+        self.assertEqual(report["stages"]["inputs"]["status"], "failed")
 
     def test_beam_check_can_be_disabled(self):
         check, report = self.run_beam_check("--min-beam-counts", "0")

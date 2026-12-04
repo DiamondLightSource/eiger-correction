@@ -163,6 +163,8 @@ them. If the detector file is absent, frames are read from
 | Detector-fit Q interval | 10–40 Å⁻¹ | `--fit-q-range LOW HIGH` |
 | Fit and final Q target step | 0.025 Å⁻¹ | `--q-step-size` |
 | Fit iterations | 10 | `--iterations` |
+| Pixel log-gain bound | ±0.5 | `--pixel-gain-clip` |
+| Detector-health warning levels | Energy band in packaged `data/detector_health.toml` | `--max-pixel-gain-sigma`, `--max-large-gain-pixels`, `--health-config` |
 | Processing and final 2theta target step | 0.025° | `--two-theta-step-size` |
 | Final Q range | 0 to NeXus Q maximum, or unmasked pyFAI maximum | `--q-max` (Å⁻¹) |
 | Angle grouping tolerance | 0.001° | `--angle-tolerance`; zero means exact repeats |
@@ -175,6 +177,21 @@ them. If the detector file is absent, frames are read from
 | Polarization factor | 0.95 | `--polarization` |
 | CdTe density | 6.2 g/cm³ | `--density` |
 | JPEG resolution | 140 dpi | `--jpeg-dpi` |
+
+### Detector health
+
+After the stage-1 fit, the report summarises the fitted per-pixel log gains:
+their standard deviation (`pixel_gain_sigma`) and the number of pixels with
+|log gain| > 0.15 (`large_gain_pixels`). A wide spread is a proxy for trapped
+charge in the CdTe sensor; a warning suggests an HV bias reset.
+
+The healthy spread depends on energy, so warning levels are looked up by
+incident energy in `src/eiger_correction/data/detector_health.toml`. Each
+`[[band]]` gives `energy_kev = [low, high)` and optional `max_pixel_gain_sigma`
+and `max_large_gain_pixels`. `--max-pixel-gain-sigma` and
+`--max-large-gain-pixels` override the table, and `--health-config FILE` uses
+another table. An energy in no band is reported as "no warning levels
+configured" without a warning.
 
 `--q-max` sets the final maximum Q in Å⁻¹; the corresponding 2theta maximum is
 calculated using the scan wavelength: `2theta = 2 asin(Q * wavelength / (4*pi))`.
