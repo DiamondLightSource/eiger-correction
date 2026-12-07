@@ -32,6 +32,13 @@ if TYPE_CHECKING:
         Scan,
     )
 
+# Photon energy (keV) times wavelength (Å), CODATA 2018.
+HC_KEV_ANGSTROM = 12.398419843320026
+# Relative spread of recorded incident energies above which to warn. EIGER
+# energies are stored to 10 eV (<0.03% here); calibrated wavelengths have
+# matched them to ~1e-5.
+ENERGY_RTOL = 1e-3
+
 
 def json_safe(value: Any) -> Any:
     """Strict JSON: nonfinite scientific metrics are null, never NaN/Infinity."""
@@ -1360,6 +1367,48 @@ def write_stacked_summary(
     return summary
 
 
+def reconcile_energies(
+    raw: Scan,
+    geometry: Mapping[str, Any],
+    geometry_source: str,
+    record: RunRecord,
+) -> Scan:
+    """Warn when the recorded incident energies disagree; never block processing.
+
+    Up to three sources: the EIGER metadata energy (used for sensor absorption),
+    the NeXus geometry wavelength, and an explicit --geometry wavelength. An
+    explicit file is the user's deliberate choice, so
+    its wavelength is used for integration even if the NeXus energy is wrong.
+    A wrong EIGER energy compromises the detector's own calibration and cannot
+    be repaired here, but integration still runs, with a warning.
+    """
+    energies = {
+        "eiger": raw.energy_kev,
+        "nexus_geometry": HC_KEV_ANGSTROM / (raw.wavelength_m * 1e10),
+    }
+    if geometry_source == "file" and "wavelength" in geometry:
+        # A file without a wavelength fails later, in PhysicalModel.
+        wavelength = float(geometry["wavelength"])
+        energies["geometry_file"] = HC_KEV_ANGSTROM / (wavelength * 1e10)
+        raw = replace(raw, wavelength_m=wavelength)
+    record.data["incident_energies_kev"] = energies
+    values = list(energies.values())
+    if max(values) - min(values) > ENERGY_RTOL * min(values):
+        labels = {
+            "eiger": "EIGER metadata",
+            "nexus_geometry": "NeXus geometry",
+            "geometry_file": "--geometry file",
+        }
+        listed = ", ".join(f"{labels[k]} {v:.4f} keV" for k, v in energies.items())
+        used = "--geometry file" if "geometry_file" in energies else "NeXus geometry"
+        record.data["warnings"].append(
+            f"Incident energies disagree by more than {ENERGY_RTOL:.1%}: {listed}. "
+            f"Integration uses the {used} wavelength; sensor absorption uses "
+            "the EIGER energy. If the EIGER energy is wrong, its threshold and flatfield were set for the wrong energy."
+        )
+    return raw
+
+
 def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> None:
     # Register compressed detector filters and import scientific libraries inside
     # the captured run, so library messages/warnings go to run.log as well.
@@ -1372,6 +1421,9 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
         geometry, geometry_provenance = load_geometry(args.scan, args.geometry)
         record.data["inputs"] = {"scan": args.scan.resolve(), **geometry_provenance}
         raw = workflow.load_scan(args.scan, args.detector, args.monitor, args.metadata)
+        raw = reconcile_energies(
+            raw, geometry, geometry_provenance["geometry_source"], record
+        )
         q_max, q_max_source = resolve_q_max(args.scan, args.q_max)
         record.data["output_q_max_angstrom_inverse"] = q_max
         record.data["output_q_max_source"] = q_max_source
