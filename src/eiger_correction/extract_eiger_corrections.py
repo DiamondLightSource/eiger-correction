@@ -1404,7 +1404,8 @@ def reconcile_energies(
         record.data["warnings"].append(
             f"Incident energies disagree by more than {ENERGY_RTOL:.1%}: {listed}. "
             f"Integration uses the {used} wavelength; sensor absorption uses "
-            "the EIGER energy. If the EIGER energy is wrong, its threshold and flatfield were set for the wrong energy."
+            "the EIGER energy. If the EIGER energy is wrong, its threshold and "
+            "flatfield were set for the wrong energy."
         )
     return raw
 
