@@ -138,7 +138,15 @@ By default, the goniometer calibration is decoded directly from the JSON blob at
 `/entry/plan_metadata/geometry_calibration` in that scan. An explicit
 `--geometry GEOMETRY_JSON` **overrides** the embedded geometry; an unreadable or
 invalid override is an error, never a silent fallback. Missing/invalid embedded
-JSON requires an explicit file. Geometry compatibility checks still apply.
+JSON requires an explicit file. An override's wavelength is always used for
+integration, so data with a wrongly recorded NeXus energy can still be
+processed. The EIGER metadata energy, the NeXus geometry energy and any override
+energy are recorded in the report (`incident_energies_kev`), and the run warns
+if they differ by more than 0.1%; it never stops for this. Sensor absorption
+always uses the EIGER energy. A wrong EIGER energy means
+its threshold and flatfield were set for the wrong energy, which cannot be
+corrected here. Other geometry compatibility checks, such as detector
+orientation, still apply.
 The selected source and checksum are recorded in the JSON report and the source
 is shown in the Markdown overview; exported HDF5 retains the selected geometry.
 `--help` describes every option and `--version` prints the installed version.

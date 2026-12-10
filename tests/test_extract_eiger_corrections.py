@@ -457,6 +457,44 @@ class GeometryInputTests(TemporaryCase):
             ):
                 cli.load_geometry(path)
 
+    def test_energy_mismatches_warn_and_geometry_file_wavelength_wins(self):
+        def check(energy_kev, nexus_m, geometry, source="file"):
+            raw = stub(energy_kev=energy_kev, wavelength_m=nexus_m)
+            record = stub(data={"warnings": []})
+            with patch.object(cli, "replace", side_effect=lambda _, **kw: stub(**kw)):
+                result = cli.reconcile_energies(raw, geometry, source, record)
+            return result, record.data
+
+        hc = cli.HC_KEV_ANGSTROM
+        one = 1e-10  # 12.3984 keV
+        # Consistent within tolerance: no warning; the file wavelength is still
+        # used so PhysicalModel's exact NeXus/geometry check passes.
+        result, data = check(hc / 1.0004, one, {"wavelength": 1.0002e-10})
+        self.assertEqual(data["warnings"], [])
+        self.assertEqual(result.wavelength_m, 1.0002e-10)
+        self.assertEqual(
+            set(data["incident_energies_kev"]),
+            {"eiger", "nexus_geometry", "geometry_file"},
+        )
+        # Wrong NeXus energy with an explicit file: warn and use the file.
+        result, data = check(hc / 0.5, one, {"wavelength": 0.5e-10})
+        self.assertEqual(result.wavelength_m, 0.5e-10)
+        (message,) = data["warnings"]
+        self.assertIn("NeXus geometry 12.3984 keV", message)
+        self.assertIn("--geometry file 24.7968 keV", message)
+        self.assertIn("uses the --geometry file wavelength", message)
+        # Wrong EIGER energy only: warn but do not change the scan.
+        for source, geometry in (("nexus", {}), ("file", {"wavelength": one})):
+            with self.subTest(source=source):
+                result, data = check(40.0, one, geometry, source)
+                self.assertEqual(result.wavelength_m, one)
+                (message,) = data["warnings"]
+                self.assertIn("EIGER metadata 40.0000 keV", message)
+        # Embedded geometry only, consistent: untouched, no warning.
+        raw_result, data = check(hc, one, {"wavelength": one}, "nexus")
+        self.assertEqual(data["warnings"], [])
+        self.assertNotIn("geometry_file", data["incident_energies_kev"])
+
 
 class AccountingTests(unittest.TestCase):
     def setUp(self):
