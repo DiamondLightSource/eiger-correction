@@ -190,6 +190,25 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     result.add_argument(
+        "--max-repeat-spread",
+        type=float,
+        default=0.03,
+        help=(
+            "Warn when repeat frames at one angle differ by more than this "
+            "fraction in I0-normalised total counts (sample or beam changed "
+            "in time); 0 disables the check"
+        ),
+    )
+    result.add_argument(
+        "--max-bad-pixel-fraction",
+        type=float,
+        default=0.05,
+        help=(
+            "Fail when the detector fit flags more than this fraction of "
+            "observed pixels as bad (scan positions disagree); 1 disables"
+        ),
+    )
+    result.add_argument(
         "--saturation",
         type=float,
         default=1e7,
@@ -382,6 +401,10 @@ def check_arguments(args: argparse.Namespace) -> None:
         raise ValueError("angle_tolerance must be finite and nonnegative")
     if not np.isfinite(args.min_beam_counts) or args.min_beam_counts < 0:
         raise ValueError("min_beam_counts must be finite and nonnegative")
+    if not np.isfinite(args.max_repeat_spread) or args.max_repeat_spread < 0:
+        raise ValueError("max_repeat_spread must be finite and nonnegative")
+    if not 0 < args.max_bad_pixel_fraction <= 1:
+        raise ValueError("max_bad_pixel_fraction must be in (0, 1]")
     if args.q_max is not None and (not np.isfinite(args.q_max) or args.q_max <= 0):
         raise ValueError("q_max must be None or finite and positive (A^-1)")
     if not np.isfinite(args.polarization) or not -1 <= args.polarization <= 1:
@@ -930,6 +953,28 @@ def process_point(
                     "Complete frame partition; arithmetic mean motor angles; summed I0"
                 ),
             }
+            if args.max_repeat_spread > 0:
+                stability = workflow.repeat_frame_stability(
+                    raw, groups, saturation=args.saturation
+                )
+                spreads = np.asarray(stability["spreads"], dtype=float)
+                unstable = np.flatnonzero(spreads > args.max_repeat_spread)
+                data["aggregation"]["repeat_spreads"] = spreads
+                data["aggregation"]["unstable_positions"] = unstable
+                if unstable.size:
+                    worst = unstable[np.argsort(spreads[unstable])[::-1][:3]]
+                    examples = ", ".join(
+                        f"{100 * spreads[i]:.0f}% at 2theta {scan.angles[i]:.1f} deg"
+                        for i in worst
+                    )
+                    context.warn(
+                        f"Repeat frames disagree at {unstable.size} of "
+                        f"{len(groups)} angles by more than "
+                        f"{100 * args.max_repeat_spread:g}% in I0-normalised "
+                        f"counts (worst: {examples}). The sample or beam changed "
+                        "during the scan without I0 following it; the detector "
+                        "fit assumes a steady sample and results may be unreliable."
+                    )
         with context.stage("geometry"):
             model = workflow.PhysicalModel(
                 geometry, scan, args.polarization, args.density, azimuth_range=azimuth
@@ -954,6 +999,7 @@ def process_point(
             "shrink_weight": 300.0,
             "frame_prior_sigma": 0.01,
             "pixel_gain_clip": args.pixel_gain_clip,
+            "max_bad_pixel_fraction": args.max_bad_pixel_fraction,
         }
         settings = {
             **options,

@@ -1,10 +1,13 @@
 """Lightweight validation regressions using synthetic data, not beamline files."""
 
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
+import h5py
 import numpy as np
 
 import eiger_correction.eiger_workflow as workflow
@@ -239,6 +242,119 @@ class FitResponseTests(unittest.TestCase):
                 workflow.fit_response(
                     cache, np.arange(10), sensor_ids, 10, npt=16, pixel_gain_clip=clip
                 )
+
+
+def consistent_cache(sensor_ids, frame_logs, profile=None):
+    """Frames that all follow one profile, scaled by ``frame_logs``."""
+    npt = sensor_ids.shape[1]
+    bins = np.tile(np.arange(npt), sensor_ids.shape[0])
+    pixels = np.arange(sensor_ids.size)
+    profile = np.linspace(0.0, 0.1, npt) if profile is None else profile
+    return {
+        index: {
+            "pixels": pixels,
+            "bins": bins,
+            "counts": np.exp(7.0 + profile[bins] + frame_log) - 0.5,
+            "log_norm": np.zeros(pixels.size),
+        }
+        for index, frame_log in enumerate(frame_logs)
+    }
+
+
+class DetectorFitGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.sensor_ids = np.broadcast_to(np.arange(8)[:, None], (8, 16)).copy()
+
+    def fit(self, cache, **options):
+        with patch("builtins.print"):
+            return workflow.fit_response(
+                cache,
+                np.arange(len(cache)),
+                self.sensor_ids,
+                frame_count=len(cache),
+                npt=16,
+                iterations=4,
+                **options,
+            )
+
+    def test_consistent_positions_pass(self):
+        fit = self.fit(consistent_cache(self.sensor_ids, np.zeros(8)))
+        self.assertFalse(fit["bad_pixel_mask"].any())
+
+    def test_disagreeing_positions_fail_with_clear_error(self):
+        # A quarter of the positions are 40% low: far beyond the +/-5% frame
+        # gain, so every pixel is rejected in those frames.
+        logs = np.log([1.0] * 9 + [0.6] * 3)
+        cache = consistent_cache(self.sensor_ids, logs)
+        with self.assertRaisesRegex(
+            workflow.DetectorFitError, "do not share one diffraction pattern"
+        ) as caught:
+            self.fit(cache)
+        self.assertIsInstance(caught.exception, ValueError)
+        self.assertIn("--max-bad-pixel-fraction", str(caught.exception))
+        fit = self.fit(cache, max_bad_pixel_fraction=1.0)
+        self.assertGreater(fit["bad_pixel_mask"].mean(), 0.05)
+
+    def test_invalid_fraction_rejected(self):
+        cache = consistent_cache(self.sensor_ids, np.zeros(8))
+        for value in (0, -0.1, 1.1, np.nan):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.fit(cache, max_bad_pixel_fraction=value)
+
+
+class RepeatFrameStabilityTests(unittest.TestCase):
+    def scan(self, root, frames, i0, native_mask=None):
+        shape = frames.shape[1:]
+        with h5py.File(root / "raw.h5", "w") as file:
+            file["data"] = frames
+        return workflow.Scan(
+            root / "scan.nxs",
+            root / "raw.h5",
+            "data",
+            np.zeros(len(frames)),
+            np.asarray(i0, dtype=float),
+            np.zeros(shape, bool) if native_mask is None else native_mask,
+            76.0,
+            0.00075,
+            "CdTe",
+            1,
+            1e-10,
+            shape,
+        )
+
+    def test_spread_of_normalised_totals_per_group(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            level = np.array([100, 100, 200, 220, 50, 300, 330], dtype=float)
+            frames = level[:, None, None] * np.ones((7, 2, 3))
+            # Doubled I0 cancels doubled counts; saturated, negative and
+            # natively masked pixels are excluded.
+            i0 = [1, 1, 2, 2, 1, 1, 1]
+            frames[5, 0, 0] = 1e9
+            frames[6, 0, 1] = -1
+            mask = np.zeros((2, 3), bool)
+            mask[1, 2] = True
+            frames[:, 1, 2] = np.arange(7) * 1000
+            scan = self.scan(root, frames, i0, mask)
+            groups = [np.array([0, 1]), np.array([2, 3]), [4], [5, 6]]
+            result = workflow.repeat_frame_stability(scan, groups, saturation=1e7)
+        np.testing.assert_allclose(result["spreads"], [0.0, 50 / 525, 0.0, 120 / 1260])
+        self.assertAlmostEqual(result["max_spread"], 50 / 525)
+
+    def test_follows_subset_source_frames(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            level = np.array([1, 2, 100, 103], dtype=float)
+            scan = self.scan(root, level[:, None, None] * np.ones((4, 2, 2)), [1] * 4)
+            subset = workflow.subset_scan(scan, [2, 3])
+            result = workflow.repeat_frame_stability(subset, [np.array([0, 1])])
+        np.testing.assert_allclose(result["spreads"], [3 / 101.5])
+
+    def test_invalid_saturation_rejected(self):
+        scan = stub(i0=np.ones(1))
+        for value in (0, -1, np.inf, np.nan):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                workflow.repeat_frame_stability(scan, [[0]], saturation=value)
 
 
 if __name__ == "__main__":
