@@ -178,6 +178,8 @@ them. If the detector file is absent, frames are read from
 | Angle grouping tolerance | 0.001° | `--angle-tolerance`; zero means exact repeats |
 | Raw saturation threshold | 10⁷ | `--saturation` |
 | No-beam threshold | 10⁻³ mean counts/pixel/frame (median of 32 sampled frames) | `--min-beam-counts`; zero disables |
+| Repeat-frame spread warning | 3% (max − min)/median of I0-normalised frame totals at one angle | `--max-repeat-spread`; zero disables |
+| Bad-pixel limit for the detector fit | 5% of observed pixels | `--max-bad-pixel-fraction`; 1 disables |
 | Overlap support | 100 pixel weight, 20 shared bins | `--overlap-min-pixels`, `--overlap-min-bins` |
 | Overlap fractional floor | 0.003 | `--overlap-floor` |
 | Diagnostic scattering interval | 30–80° | `--diagnostic-range LOW HIGH` |
@@ -311,7 +313,14 @@ subtraction, additive offset, Q-dependent scale or new fit model was introduced.
 **Every run (`--validation basic` or stronger):** check input shape/metadata,
 positive I0, that the detector saw beam (a scan whose median sampled frame is
 below `--min-beam-counts` fails in the `inputs` stage with `NoBeamError`; I0 is
-not used for this because its offset makes it unreliable), complete grouping/mean-angle/summed-I0 identities, vertical geometry,
+not used for this because its offset makes it unreliable), complete grouping/mean-angle/summed-I0 identities,
+repeat-frame stability (repeat frames at one angle whose I0-normalised totals
+differ by more than `--max-repeat-spread` give a warning naming the worst
+angles: the sample or beam changed in time without I0 following it; clean
+scans stay below 1%), a bad-pixel limit on every detector fit (more than
+`--max-bad-pixel-fraction` of observed pixels flagged bad fails the run with
+`DetectorFitError`, since it means positions disagree rather than that the
+detector is faulty), vertical geometry,
 constant-pattern physical normalization, fit support, connected overlap graph,
 positive finite gains, mean-log gauge, invariant signal/variance/pixel counts,
 correct normalization-only scale application, accumulator conservation, and

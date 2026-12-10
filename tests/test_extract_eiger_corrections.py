@@ -134,9 +134,12 @@ class ArgumentTests(TemporaryCase):
         self.assertEqual(args.two_theta_step_size, 0.025)
         self.assertIsNone(args.q_max)
         self.assertEqual(args.min_beam_counts, workflow.MIN_BEAM_COUNTS_PER_PIXEL)
+        self.assertEqual(args.max_repeat_spread, workflow.MAX_REPEAT_SPREAD)
+        self.assertEqual(args.max_bad_pixel_fraction, workflow.MAX_BAD_PIXEL_FRACTION)
         for values in (
             {"q_max": None, "angle_tolerance": 0.0, "polarization": -1.0},
             {"min_beam_counts": 0.0},
+            {"max_repeat_spread": 0.0, "max_bad_pixel_fraction": 1.0},
             {"q_max": 40.0, "polarization": 1.0},
         ):
             with self.subTest(values=values):
@@ -187,6 +190,8 @@ class ArgumentTests(TemporaryCase):
             "overlap_floor": [0, -1, np.inf, np.nan],
             "angle_tolerance": [-1, np.inf, np.nan],
             "min_beam_counts": [-1, np.inf, np.nan],
+            "max_repeat_spread": [-0.01, np.inf, np.nan],
+            "max_bad_pixel_fraction": [0, -0.1, 1.01, np.nan],
             "q_max": [0, -1, np.inf, np.nan],
             "polarization": [-1.01, 1.01, np.inf, np.nan],
         }
@@ -881,6 +886,13 @@ class SyntheticExtractionTests(TemporaryCase):
             "load_scan": {"return_value": raw},
             "check_beam": {"return_value": {"median_counts_per_pixel": 100.0}},
             "aggregate_equal_angle_frames": {"side_effect": aggregate},
+            "repeat_frame_stability": {
+                "side_effect": lambda scan, groups, **_: {
+                    "spreads": np.zeros(len(groups)),
+                    "max_spread": 0.0,
+                    "median_spread": 0.0,
+                }
+            },
             "PhysicalModel": {"return_value": model},
             "detector_layout": {
                 "return_value": (
@@ -1045,6 +1057,46 @@ class SyntheticExtractionTests(TemporaryCase):
         check, report = self.run_beam_check("--min-beam-counts", "0")
         check.assert_not_called()
         self.assertIsNone(report["inputs"]["beam_check"])
+
+    def run_stability_check(self, spreads, *options):
+        directory = self.root / "stability"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            check = cast(MagicMock, workflow.repeat_frame_stability)
+            check.side_effect = None
+            check.return_value = {"spreads": np.asarray(spreads)}
+            code = cli_main.main(
+                self.argv(directory, "--validation", "basic", *options)
+            )
+            self.assertEqual(code, 0, (directory / "run.log").read_text())
+            fitter = cast(MagicMock, workflow.fit_response)
+            fractions = {
+                call.kwargs["max_bad_pixel_fraction"] for call in fitter.call_args_list
+            }
+        return check, fractions, strict_json(directory / "report.json")
+
+    def test_unstable_repeat_frames_warn_and_processing_continues(self):
+        check, fractions, report = self.run_stability_check([0.001, 0.2, 0.05, 0.0])
+        check.assert_called_once()
+        self.assertEqual(report["status"], "completed_with_warnings")
+        self.assertEqual(report["aggregation"]["unstable_positions"], [1, 2])
+        (warning,) = [w for w in report["warnings"] if "Repeat frames" in w]
+        self.assertIn("at 2 of 4 angles by more than 3%", warning)
+        self.assertLess(warning.index("20%"), warning.index("5%"))
+        self.assertEqual(fractions, {workflow.MAX_BAD_PIXEL_FRACTION})
+
+    def test_stable_repeat_frames_do_not_warn(self):
+        _, _, report = self.run_stability_check([0.001, 0.02, 0.0, 0.0])
+        self.assertEqual(report["aggregation"]["unstable_positions"], [])
+        self.assertFalse([w for w in report["warnings"] if "Repeat frames" in w])
+
+    def test_stability_check_can_be_disabled(self):
+        check, fractions, report = self.run_stability_check(
+            [0.5] * 4, "--max-repeat-spread", "0", "--max-bad-pixel-fraction", "1"
+        )
+        check.assert_not_called()
+        self.assertNotIn("repeat_spreads", report["aggregation"])
+        self.assertEqual(fractions, {1.0})
 
     def test_output_crop_does_not_change_scale_integration(self):
         directory = self.root / "cropped"

@@ -374,6 +374,56 @@ def aggregate_equal_angle_frames(
     ), group_members
 
 
+# Largest tolerated spread, (max - min) / median, of I0-normalised total counts
+# between repeat frames at one detector angle. Repeat frames share geometry and
+# detector, so only the sample or beam can change them.
+MAX_REPEAT_SPREAD = 0.03
+
+
+def repeat_frame_stability(
+    scan: Scan,
+    groups: Sequence[ArrayLike],
+    saturation: float = 1e7,
+) -> Payload:
+    """Measure how far repeat frames at each detector angle disagree.
+
+    Each frame's total counts over valid pixels (native mask, negative,
+    nonfinite and saturated values excluded) is divided by its I0. Within one
+    angle group these should agree to well under 1%; a larger spread means the
+    scattering changed in time without I0 following it (sample moving or
+    settling, beam drifting across a capillary). Single-frame groups have no
+    spread. Indices in ``groups`` refer to ``scan.angles``.
+    """
+    if not np.isfinite(saturation) or saturation <= 0:
+        raise ValueError("saturation must be finite and positive")
+    sources = source_frame_indices(scan)
+    spreads = np.zeros(len(groups))
+    with h5py.File(scan.detector_path, "r") as file:
+        data = h5_dataset(file, scan.detector_dataset)
+        for group_index, members in enumerate(groups):
+            members = np.asarray(members, dtype=np.intp).reshape(-1)
+            if members.size < 2:
+                continue
+            totals = np.empty(members.size)
+            for position, member in enumerate(members):
+                frame = np.asarray(data[int(sources[member])], dtype=np.float64)
+                valid = (
+                    ~scan.native_mask
+                    & np.isfinite(frame)
+                    & (frame >= 0)
+                    & (frame < saturation)
+                )
+                totals[position] = frame[valid].sum() / scan.i0[member]
+            median = float(np.median(totals))
+            if median > 0:
+                spreads[group_index] = (totals.max() - totals.min()) / median
+    return {
+        "spreads": spreads,
+        "max_spread": float(spreads.max(initial=0.0)),
+        "median_spread": float(np.median(spreads)) if spreads.size else 0.0,
+    }
+
+
 def detector_layout(
     shape: tuple[int, ...],
 ) -> tuple[BoolArray, NDArray[np.int16]]:
@@ -627,6 +677,16 @@ def build_cache(
     return cache
 
 
+class DetectorFitError(ValueError):
+    """The detector-response fit could not describe the scan positions."""
+
+
+# Healthy scans flag well under 1% of observed pixels as bad (at most ~0.6%,
+# at 40 keV with the old +/-0.15 gain clip). A large bad fraction means the
+# positions disagree, not that the detector is faulty.
+MAX_BAD_PIXEL_FRACTION = 0.05
+
+
 def fit_response(
     cache: Cache,
     indices: ArrayLike,
@@ -641,6 +701,7 @@ def fit_response(
     shrink_weight: float = 300.0,
     frame_prior_sigma: float = 0.01,
     pixel_gain_clip: float = 0.5,
+    max_bad_pixel_fraction: float = MAX_BAD_PIXEL_FRACTION,
 ) -> Payload:
     """Fit per-pixel, per-sensor and per-frame log gains to cached observations.
 
@@ -648,12 +709,18 @@ def fit_response(
     response lies beyond the bound keep a large residual, are repeatedly rejected
     and end up flagged bad, so the bound must exceed the real pixel spread
     (about 6% sigma with heavy tails at 40 keV, where +-0.15 flagged ~3000 pixels).
+
+    Raises :class:`DetectorFitError` when more than ``max_bad_pixel_fraction``
+    of pixels with at least ``minimum_observations`` observations end up
+    flagged bad.
     """
     indices = np.asarray(indices, dtype=int)
     if len(indices) < 2 or any(int(index) not in cache for index in indices):
         raise ValueError("Invalid fit positions")
     if not np.isfinite(pixel_gain_clip) or pixel_gain_clip <= 0:
         raise ValueError("pixel_gain_clip must be finite and positive")
+    if not 0 < max_bad_pixel_fraction <= 1:
+        raise ValueError("max_bad_pixel_fraction must be in (0, 1]")
     shape = sensor_ids.shape
     sensors_flat = sensor_ids.ravel()
     pixel_log = np.zeros(sensor_ids.size)
@@ -839,6 +906,20 @@ def fit_response(
     bad_pixels = (
         (observed_count >= minimum_observations) & (rejected >= 3) & (fraction >= 0.2)
     )
+    eligible = int(np.count_nonzero(observed_count >= minimum_observations))
+    bad_count = int(np.count_nonzero(bad_pixels))
+    if eligible and bad_count / eligible > max_bad_pixel_fraction:
+        last_rejected = history[-1]["rejected_percent"] if history else 0.0
+        raise DetectorFitError(
+            f"Detector fit flagged {bad_count} of {eligible} observed pixels "
+            f"({100 * bad_count / eligible:.1f}%) as bad, more than "
+            f"{100 * max_bad_pixel_fraction:g}%; the final iteration rejected "
+            f"{last_rejected:.1f}% of observations. The scan "
+            "positions do not share one diffraction pattern, usually because "
+            "the sample or beam changed during the scan (see any repeat-frame "
+            "warning). Check the sample and re-measure; "
+            "--max-bad-pixel-fraction 1 disables this check."
+        )
     sensor_map = np.ones(shape)
     for index in range(8):
         sensor_map[sensor_ids == index] = np.exp(sensor_log[index])
