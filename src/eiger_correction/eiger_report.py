@@ -315,6 +315,57 @@ def render_markdown(record: Mapping[str, Any]) -> str:
             fence += "`"
         paragraph(f"{fence}text\n{trace.rstrip()}\n{fence}")
 
+    thresholds = record.get("detector_health_thresholds")
+    if thresholds:
+        section("Detector health")
+        health_rows = [
+            (point.get("label"), point.get("detector_fit", {}).get("health"))
+            for point in points
+        ] or [(None, record.get("detector_fit", {}).get("health"))]
+        table(
+            [
+                *(["Point"] if points else []),
+                "Status",
+                "Pixel log-gain spread (σ)",
+                # Pipes are escaped so the header stays one Markdown cell.
+                "Pixels with \\|log gain\\| > "
+                f"{thresholds.get('large_gain_log_level')}",
+                "Usable pixels",
+            ],
+            [
+                (
+                    *([label] if points else []),
+                    health.get("status") if health else "not yet recorded",
+                    health.get("pixel_gain_sigma") if health else "—",
+                    health.get("large_gain_pixels") if health else "—",
+                    health.get("usable_pixels") if health else "—",
+                )
+                for label, health in health_rows
+            ],
+        )
+
+        def level(key: str) -> str:
+            value = thresholds.get(key)
+            if value is None:
+                return "not set"
+            return f"{_text(value)} ({_text(thresholds.get(f'{key}_source'))})"
+
+        table(
+            ["Warning level", "Value"],
+            [
+                ("Incident energy (keV)", thresholds.get("energy_kev")),
+                ("Energy band", thresholds.get("band") or "none matched"),
+                ("Maximum spread (σ)", level("max_pixel_gain_sigma")),
+                ("Maximum large-gain pixels", level("max_large_gain_pixels")),
+            ],
+        )
+        paragraph(
+            "A wide pixel-gain spread after the Dectris flat-field is a proxy for "
+            "trapped charge in the CdTe sensor (cleared by an HV bias reset). "
+            "The healthy spread depends on energy, so levels are set per energy "
+            "band."
+        )
+
     section("Validation")
     integrity_status = (
         _point_summary(points, lambda point: point.get("integrity_checks", {}))
