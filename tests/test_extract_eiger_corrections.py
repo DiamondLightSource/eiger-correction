@@ -537,6 +537,13 @@ class AccountingTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             cli.check_conservation(self.unity, ungauged, self.scale_fit)
 
+    def test_with_a_prior_a_disconnected_graph_is_allowed(self):
+        """Positions without usable overlaps are held near 1 by the prior
+        (a weak scan), and reported as a warning by the caller"""
+        graph = {"n_components": 2, "n_positions": 4, "settings": {"prior_sigma": 0.05}}
+        result = cli.check_conservation(self.unity, self.final, graph)
+        self.assertEqual(result["status"], "passed")
+
     def test_unsupported_bins_are_counted(self):
         unity = copy.deepcopy(self.unity)
         group = unity["groups"]["merged_2theta"]

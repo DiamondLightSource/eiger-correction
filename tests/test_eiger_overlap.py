@@ -66,7 +66,7 @@ class RefinePositionScalesTests(unittest.TestCase):
     def test_connected_nonuniform_coverage_sign_gauge_and_diagnostics(self):
         group, gains, _ = make_group()
         baseline = deepcopy(group)
-        result = workflow.refine_position_scales(group)
+        result = workflow.refine_position_scales(group, prior_sigma=None)
         expected = gains / np.exp(np.mean(np.log(gains)))
         np.testing.assert_allclose(result["frame_gains"], expected, rtol=2e-14)
         self.assertAlmostEqual(np.mean(np.log(result["frame_gains"])), 0.0, places=15)
@@ -89,6 +89,7 @@ class RefinePositionScalesTests(unittest.TestCase):
                 "minimum_pixel_weight": 100.0,
                 "minimum_overlap_bins": 20,
                 "fractional_floor": 0.003,
+                "prior_sigma": None,
             },
         )
         json.dumps(
@@ -104,21 +105,27 @@ class RefinePositionScalesTests(unittest.TestCase):
         frames[0, 0, :30] *= 1.04
         frames[1, 0, 20:70] *= 0.97
         frames[2, 2, :50] *= 10
-        result = workflow.refine_position_scales(group, fractional_floor=0.01)
+        result = workflow.refine_position_scales(
+            group, fractional_floor=0.01, prior_sigma=None
+        )
         incidence = np.array([[1.0, -1.0, 0.0], [1.0, 0.0, -1.0], [0.0, 1.0, -1.0]])
         deltas, weights = [], []
         for edge, (i, j) in zip(result["edges"], [(0, 1), (0, 2), (1, 2)], strict=True):
             signal, norm, variance = frames[:, 0], frames[:, 1], frames[:, 2]
-            w = 1 / (
-                variance[i] / signal[i] ** 2 + variance[j] / signal[j] ** 2 + 0.01**2
-            )
-            delta = np.average(
-                np.log(signal[i] / norm[i]) - np.log(signal[j] / norm[j]), weights=w
+            # common weights; log ratio of the weighted sums of intensities
+            w = 1 / (1 / norm[i] + 1 / norm[j])
+            sum_i = np.dot(w, signal[i] / norm[i])
+            sum_j = np.dot(w, signal[j] / norm[j])
+            delta = np.log(sum_i / sum_j)
+            log_variance = (
+                np.dot(w**2, variance[i] / norm[i] ** 2) / sum_i**2
+                + np.dot(w**2, variance[j] / norm[j] ** 2) / sum_j**2
+                + 0.01**2 / signal.shape[1]
             )
             self.assertAlmostEqual(edge["delta"], delta)
-            self.assertAlmostEqual(edge["weight"], w.sum())
+            self.assertAlmostEqual(edge["weight"] * log_variance, 1.0)
             deltas.append(delta)
-            weights.append(w.sum())
+            weights.append(1 / log_variance)
         weights = np.array(weights)
         laplacian = incidence.T @ (weights[:, None] * incidence)
         constrained = np.block(
@@ -152,8 +159,11 @@ class RefinePositionScalesTests(unittest.TestCase):
         ]:
             frames[position, field, index] = value
         frames[:, 2, 12:15] = 0.0  # Positive floor makes zero variance valid.
-        result = workflow.refine_position_scales(group)
-        self.assertEqual(result["edges"][0]["n_bins"], 28)
+        # zero signal is a valid, empty bin (weak scans have many); make it
+        # empty in both positions so the gains stay exact
+        frames[1, 0, 0] = 0.0
+        result = workflow.refine_position_scales(group, prior_sigma=None)
+        self.assertEqual(result["edges"][0]["n_bins"], 29)
         np.testing.assert_allclose(
             result["frame_gains"], gains / np.exp(np.log(gains).mean())
         )
@@ -165,7 +175,8 @@ class RefinePositionScalesTests(unittest.TestCase):
         self.assertEqual(workflow.refine_position_scales(group)["n_pair_bins"], 20)
         group["per_frame"][1, 3, 0] = 99.999
         with self.assertRaisesRegex(ValueError, "Disconnected"):
-            workflow.refine_position_scales(group)
+            workflow.refine_position_scales(group, prior_sigma=None)
+        self.assertEqual(workflow.refine_position_scales(group)["n_components"], 2)
         self.assertEqual(
             workflow.refine_position_scales(group, minimum_overlap_bins=19)[
                 "n_pair_bins"
@@ -184,7 +195,54 @@ class RefinePositionScalesTests(unittest.TestCase):
                     ValueError,
                     "Disconnected overlap graph.*components=.*unsupported positions=",
                 ):
-                    workflow.refine_position_scales(group)
+                    workflow.refine_position_scales(group, prior_sigma=None)
+
+    def test_with_the_prior_unconnected_positions_are_held_near_unity(self):
+        group, _, _ = make_group(
+            gains=[1.0, 1.0, 1.0, 1.0], coverage=[(0, 80), (0, 80), (0, 80), (0, 0)]
+        )
+        result = workflow.refine_position_scales(group)
+        self.assertEqual(result["components"], [[0, 1, 2], [3]])
+        np.testing.assert_allclose(result["frame_gains"], 1.0, atol=1e-12)
+        self.assertEqual(result["settings"]["prior_sigma"], 0.05)
+
+    def test_the_prior_is_negligible_against_strong_overlaps(self):
+        group, gains, _ = make_group(gains=[0.97, 1.02, 1.05, 0.99])
+        frames = group["per_frame"]
+        frames[:, 2] = frames[:, 0] * 1e-6  # strong data: tiny variance
+        strong = workflow.refine_position_scales(group)
+        exact = workflow.refine_position_scales(group, prior_sigma=None)
+        np.testing.assert_allclose(
+            strong["frame_gains"], exact["frame_gains"], rtol=1e-3
+        )
+
+    def test_no_edges_at_all_gives_unit_gains_with_the_prior(self):
+        group, _, _ = make_group(coverage=[(0, 40), (40, 80), (80, 120), (120, 160)])
+        result = workflow.refine_position_scales(group)
+        self.assertEqual(result["n_edges"], 0)
+        np.testing.assert_allclose(result["frame_gains"], 1.0)
+
+    def test_weak_overlaps_are_unbiased_and_do_not_tilt_the_sweep(self):
+        """Poisson counts of a few per bin: a mean of log ratios tilted such a
+        sweep by about 20%; ratios of sums with the prior stay within ~2%"""
+        rng = np.random.default_rng(1)
+        positions, bins, width, step = 40, 2000, 150, 45
+        axis = np.arange(bins, dtype=float)
+        shape = 1 + 0.5 * np.exp(-axis / 600) + 0.2 * np.sin(axis / 15) ** 2
+        true = np.exp(rng.normal(0, 0.03, positions))
+        true /= np.exp(np.log(true).mean())
+        frames = np.zeros((positions, 4, bins))
+        for p in range(positions):
+            sel = slice(p * step, min(p * step + width, bins))
+            count = np.zeros(bins)
+            count[sel] = 300 * (0.7 + 0.6 * rng.random(sel.stop - sel.start))
+            signal = rng.poisson(true[p] * shape * count * 0.03).astype(float)
+            frames[p] = [signal, count, signal, count]  # ~9 counts per bin
+        result = workflow.refine_position_scales({"per_frame": frames, "axis": axis})
+        error = np.log(result["frame_gains"]) - np.log(true)
+        tilt = np.polyfit(np.arange(positions), error, 1)[0] * positions
+        self.assertLess(abs(tilt), 0.03)
+        self.assertLess(float(np.std(error)), 0.035)
 
     def test_invalid_parameters(self):
         group, _, _ = make_group()
@@ -275,7 +333,9 @@ class ApplyPositionScalesTests(unittest.TestCase):
 
     def test_end_to_end_common_scale_including_nonoverlap_bins(self):
         processed, gains, profile = make_processed()
-        fit = workflow.refine_position_scales(processed["groups"]["merged_2theta"])
+        fit = workflow.refine_position_scales(
+            processed["groups"]["merged_2theta"], prior_sigma=None
+        )
         corrected = workflow.apply_position_scales(processed, fit["frame_gains"])
         group = corrected["groups"]["merged_2theta"]
         expected = profile * np.exp(np.mean(np.log(gains)))

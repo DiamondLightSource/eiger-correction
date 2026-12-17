@@ -184,6 +184,7 @@ them. If the detector file is absent, frames are read from
 | Bad-pixel limit for the detector fit | 5% of observed pixels | `--max-bad-pixel-fraction`; 1 disables |
 | Overlap support | 100 pixel weight, 20 shared bins | `--overlap-min-pixels`, `--overlap-min-bins` |
 | Overlap fractional floor | 0.003 | `--overlap-floor` |
+| Prior on position scales (weak scans) | σ = 5% in log, towards 1 | `--overlap-prior-sigma`; zero removes it |
 | Diagnostic scattering interval | 30–80° | `--diagnostic-range LOW HIGH` |
 | Independent validation | One held-out detector fold | `--validation basic\|holdout\|full` |
 | Polarization factor | 0.95, the I15-1 value at 76.69 keV; warns at other energies | `--polarization` |
