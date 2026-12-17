@@ -482,14 +482,20 @@ def azimuth_mask(
     model: PhysicalModel,
     angle: float,
     integrator: AzimuthalIntegrator | None = None,
+    azimuth_range: tuple[float, float] | None = None,
 ) -> BoolArray:
     """True outside the model's chi wedge, evaluated at this motor position.
 
     This is a pixel-centre mask, not fractional clipping at wedge boundaries.
     It is geometry dependent and must never be folded into a fixed pixel mask.
     Models without an azimuth_range attribute retain legacy all-chi behaviour.
+    ``azimuth_range`` overrides the model's wedge (e.g. for a sub-wedge).
     """
-    limits = validate_azimuth_range(getattr(model, "azimuth_range", None))
+    limits = validate_azimuth_range(
+        azimuth_range
+        if azimuth_range is not None
+        else getattr(model, "azimuth_range", None)
+    )
     if limits is None:
         return np.zeros(model.shape, dtype=bool)
     if integrator is None:
@@ -593,12 +599,13 @@ def integrate_frame(
     unit: str = "q_nm^-1",
     frame_gain: float = 1.0,
     saturation: float = 1e7,
+    azimuth_range: tuple[float, float] | None = None,
 ) -> Integrate1dResult:
     integrator, q_pixels, norm, absorption, prefactor = model.arrays(angle)
     counts = np.asarray(counts, dtype=float)
     bad = (
         mask
-        | azimuth_mask(model, angle, integrator)
+        | azimuth_mask(model, angle, integrator, azimuth_range)
         | ~np.isfinite(counts)
         | (counts < 0)
         | (counts >= saturation)
@@ -1658,6 +1665,42 @@ def theta_range_for_scan(
     return 0.0, upper
 
 
+def split_wedge(
+    azimuth_range: ArrayLike | None,
+) -> dict[str, tuple[float, float]] | None:
+    """The two halves of a chi wedge centred on the vertical plane (chi = +/-90
+    degrees), which are mirror images about it; None if there is no wedge or
+    it is not centred there (then the halves are not equivalent)."""
+    limits = validate_azimuth_range(azimuth_range)
+    if limits is None:
+        return None
+    lower, upper = limits
+    centre = 0.5 * (lower + upper)
+    if not np.isclose(abs(centre), 90.0, atol=1e-6) or upper <= lower:
+        return None
+    return {"low": (lower, centre), "high": (centre, upper)}
+
+
+def _merged_group(values: Mapping[int, Integrate1dResult]) -> Payload:
+    return {
+        **merge_results(values),
+        "per_frame": np.array(
+            [
+                [
+                    getattr(result, field)
+                    for field in (
+                        "sum_signal",
+                        "sum_normalization",
+                        "sum_variance",
+                        "count",
+                    )
+                ]
+                for result in values.values()
+            ]
+        ),
+    }
+
+
 def process_scan(
     scan: Scan,
     calibration: Mapping[str, Any],
@@ -1669,11 +1712,15 @@ def process_scan(
     allow_extrapolation: bool = True,
     saturation: float = 1e7,
     theta_range: tuple[float, float] | None = None,
+    subwedges: bool = False,
 ) -> Payload:
     """Integrate with optional explicit (lower, upper) 2theta limits in degrees.
 
     None starts at zero and uses the maximum unmasked pyFAI pixel centre.
     Explicit (lower, upper) tuples remain supported for existing callers.
+    With ``subwedges``, the two halves of a vertical chi wedge (split_wedge) are
+    also integrated on the Q grid, into ``subwedges`` (kept out of ``groups``,
+    so they never reach the pattern files).
     """
     theta_limits: tuple[float, float] | None = None
     if theta_range is not None:
@@ -1721,6 +1768,12 @@ def process_scan(
         "merged_q": {},
         "merged_2theta": {},
     }
+    halves = (
+        split_wedge(getattr(model, "azimuth_range", None)) if subwedges else None
+    ) or {}
+    half_results: dict[str, dict[int, Integrate1dResult]] = {
+        name: {} for name in halves
+    }
     with h5py.File(scan.detector_path, "r") as file:
         for index, angle in enumerate(scan.angles):
             counts = h5_dataset(file, scan.detector_dataset)[index]
@@ -1741,26 +1794,22 @@ def process_scan(
                     gains[index],
                     saturation,
                 )
-    payload = {
-        name: {
-            **merge_results(values),
-            "per_frame": np.array(
-                [
-                    [
-                        getattr(result, field)
-                        for field in (
-                            "sum_signal",
-                            "sum_normalization",
-                            "sum_variance",
-                            "count",
-                        )
-                    ]
-                    for result in values.values()
-                ]
-            ),
-        }
-        for name, values in results.items()
-    }
+            for name, wedge in halves.items():
+                half_results[name][index] = integrate_frame(
+                    model,
+                    counts,
+                    angle,
+                    scan.i0[index],
+                    mask,
+                    divisor,
+                    q_npt,
+                    q_range,
+                    "q_nm^-1",
+                    gains[index],
+                    saturation,
+                    azimuth_range=wedge,
+                )
+    payload = {name: _merged_group(values) for name, values in results.items()}
     for name, group in payload.items():
         np.testing.assert_allclose(
             group["per_frame"].sum(axis=0), group["accumulators"]
@@ -1778,6 +1827,10 @@ def process_scan(
         )
     return {
         "groups": payload,
+        "subwedges": {
+            name: {**_merged_group(values), "unit": "q_nm^-1", "wedge": halves[name]}
+            for name, values in half_results.items()
+        },
         "frame_gains": gains,
         "mask": mask,
         "saturation": saturation,

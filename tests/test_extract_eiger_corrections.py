@@ -914,6 +914,11 @@ class SyntheticExtractionTests(TemporaryCase):
         stack.enter_context(patch.object(cli, "integrate_theta", return_value=unity))
         output = copy.deepcopy(unity)
         output["groups"]["merged_q"] = copy.deepcopy(unity["groups"]["merged_2theta"])
+        # an isotropic sample: the two halves of the wedge are the same
+        output["subwedges"] = {
+            name: {**copy.deepcopy(output["groups"]["merged_q"]), "wedge": wedge}
+            for name, wedge in (("low", (67.5, 90.0)), ("high", (90.0, 112.5)))
+        }
         stack.enter_context(patch.object(workflow, "process_scan", return_value=output))
         stack.enter_context(
             patch.object(
@@ -1262,6 +1267,8 @@ class SyntheticExtractionTests(TemporaryCase):
         self.assertEqual(pattern.provenance["producer"], "eiger-correction")
         self.assertEqual(pattern.provenance["polarization_source"], "default")
         self.assertEqual(pattern.provenance["geometry_source"], "nexus")
+        self.assertEqual(report["anisotropy"]["status"], "passed")
+        self.assertEqual(report["stages"]["anisotropy"]["status"], "passed")
         self.assertIn(
             "/entry/plan_metadata/geometry_calibration",
             (directory / "report.md").read_text(),

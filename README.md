@@ -188,6 +188,7 @@ them. If the detector file is absent, frames are read from
 | Independent validation | One held-out detector fold | `--validation basic\|holdout\|full` |
 | Polarization factor | 0.95, the I15-1 value at 76.69 keV; warns at other energies | `--polarization` |
 | CdTe density | 5.85 g/cm³ | `--density` |
+| Wedge asymmetry warning (anisotropy) | 2% and 5σ in any 2 Å⁻¹ Q band | `--max-wedge-asymmetry`; zero disables |
 | JPEG resolution | 140 dpi | `--jpeg-dpi` |
 
 ### Detector health
@@ -265,6 +266,13 @@ Every run directory contains:
 	The overlap figure notes that individual curves may spike where few pixels
 	contribute; A retains all supported bins, while B uses the diagnostic
 	pixel-weight threshold. The historical JPEG filename is retained for existing links.
+- **Anisotropy check** (`report.json` `anisotropy`): the two halves of the azimuth
+	wedge (e.g. 67.5–90° and 90–112.5°) are mirror images about the vertical plane,
+	so for an isotropic sample they agree. Both are integrated with the final gains
+	and compared in 2 Å⁻¹ Q bands (relative difference, its σ, χ²/N per bin); a band
+	differing by more than `--max-wedge-asymmetry` and 5σ raises a warning: texture
+	or a spotty sample, which a 1D pattern cannot represent. Not applicable with
+	`--all-azimuths` or a wedge off the vertical plane.
 - **JSON run report** (`report.json`): status, inputs, software versions and source/geometry
 	hashes, settings, per-stage timing, validation metrics, fit history, all gains,
 	graph edges/support, residual summaries, output names, warnings and exceptions.
