@@ -401,20 +401,32 @@ class WeakScanFitTests(unittest.TestCase):
         fitted -= fitted.mean()
         return fit, fitted, true - true.mean(), log_norm
 
+    @staticmethod
+    def regress(fitted, true, log_norm):
+        """(recovery, invented): fitted = a + recovery*true + invented*log_norm.
+        Regressing on both keeps a chance correlation between the random true
+        gains and the normalisation out of the invented-structure term."""
+        design = np.column_stack((np.ones(true.size), true, log_norm))
+        (_, recovery, invented), *_ = np.linalg.lstsq(design, fitted, rcond=None)
+        return recovery, invented
+
     def test_strong_scan_recovers_pixel_gains(self):
-        fit, fitted, true, _ = self.fit(1000.0)
+        fit, fitted, true, log_norm = self.fit(1000.0)
         self.assertFalse(fit["bad_pixel_mask"].any())
-        self.assertGreater(np.polyfit(true, fitted, 1)[0], 0.95)
+        recovery, invented = self.regress(fitted, true, log_norm)
+        self.assertGreater(recovery, 0.95)
+        self.assertLess(abs(invented), 0.01)
 
     def test_weak_scan_completes_and_shrinks_towards_unity(self):
         for level in (1.0, 0.1, 0.01):
             with self.subTest(level=level):
                 fit, fitted, true, log_norm = self.fit(level)
                 self.assertFalse(fit["bad_pixel_mask"].any())
-                self.assertLess(np.polyfit(true, fitted, 1)[0], 0.3)
-                # no pattern from the normalisation: log(N + 0.5) averaging
-                # gave a slope of about -0.07 here
-                self.assertLess(abs(np.polyfit(log_norm, fitted, 1)[0]), 0.01)
+                recovery, invented = self.regress(fitted, true, log_norm)
+                self.assertLess(recovery, 0.3)
+                # no pattern from the normalisation: averaging log(N + 0.5)
+                # invented one with a coefficient of about -0.07 here
+                self.assertLess(abs(invented), 0.01)
 
     def test_almost_empty_scan_leaves_gains_near_unity(self):
         _, fitted, _, _ = self.fit(0.01)
