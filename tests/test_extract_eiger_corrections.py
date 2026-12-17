@@ -189,6 +189,7 @@ class ArgumentTests(TemporaryCase):
             "density": [0, -1, np.inf, np.nan],
             "overlap_min_pixels": [0, -1, np.inf, np.nan],
             "overlap_floor": [0, -1, np.inf, np.nan],
+            "overlap_prior_sigma": [-0.01, np.inf, np.nan],
             "angle_tolerance": [-1, np.inf, np.nan],
             "min_beam_counts": [-1, np.inf, np.nan],
             "max_repeat_spread": [-0.01, np.inf, np.nan],
@@ -536,6 +537,13 @@ class AccountingTests(unittest.TestCase):
         ungauged = workflow.apply_position_scales(self.unity, np.full(4, 2.0))
         with self.assertRaises(AssertionError):
             cli.check_conservation(self.unity, ungauged, self.scale_fit)
+
+    def test_with_a_prior_a_disconnected_graph_is_allowed(self):
+        """Positions without usable overlaps are held near 1 by the prior
+        (a weak scan), and reported as a warning by the caller"""
+        graph = {"n_components": 2, "n_positions": 4, "settings": {"prior_sigma": 0.05}}
+        result = cli.check_conservation(self.unity, self.final, graph)
+        self.assertEqual(result["status"], "passed")
 
     def test_unsupported_bins_are_counted(self):
         unity = copy.deepcopy(self.unity)
@@ -1223,6 +1231,37 @@ class SyntheticExtractionTests(TemporaryCase):
                 np.testing.assert_array_equal(
                     axis_values[()], np.arange(signal.shape[dimension])
                 )
+
+    def test_positions_held_by_the_prior_are_warned_about(self):
+        directory = self.root / "held_positions"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack)
+            refine = cast(MagicMock, workflow.refine_position_scales)
+            refine.return_value = {
+                **refine.return_value,
+                "components": [[0, 1, 2], [3]],
+                "n_components": 2,
+                "settings": {"prior_sigma": 0.05},
+            }
+            code = cli_main.main(
+                self.argv(
+                    directory,
+                    "--validation",
+                    "basic",
+                    "--q-step-size",
+                    "1.875",
+                    "--two-theta-step-size",
+                    "6.25",
+                )
+            )
+        report = strict_json(directory / "report.json")
+        self.assertEqual(code, 0, report.get("error", {}).get("traceback"))
+        self.assertTrue(
+            any(
+                "share no usable overlap" in w and "positions [3]" in w
+                for w in report["warnings"]
+            )
+        )
 
     def test_end_to_end_uses_embedded_geometry_by_default(self):
         directory = self.root / "embedded_extraction"

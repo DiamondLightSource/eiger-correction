@@ -280,6 +280,16 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--overlap-min-bins", type=int, default=20)
     result.add_argument("--overlap-floor", type=float, default=0.003)
     result.add_argument(
+        "--overlap-prior-sigma",
+        type=float,
+        default=0.05,
+        help=(
+            "Prior on each position's log intensity scale: holds positions of "
+            "weak scans near 1 instead of failing; negligible for strong scans. "
+            "0 removes it (then every position must overlap the others)"
+        ),
+    )
+    result.add_argument(
         "--validation",
         choices=("basic", "holdout", "full"),
         default="holdout",
@@ -427,6 +437,8 @@ def check_arguments(args: argparse.Namespace) -> None:
         raise ValueError("min_beam_counts must be finite and nonnegative")
     if not np.isfinite(args.max_wedge_asymmetry) or args.max_wedge_asymmetry < 0:
         raise ValueError("max_wedge_asymmetry must be finite and nonnegative")
+    if not np.isfinite(args.overlap_prior_sigma) or args.overlap_prior_sigma < 0:
+        raise ValueError("overlap_prior_sigma must be finite and nonnegative")
     if not np.isfinite(args.max_repeat_spread) or args.max_repeat_spread < 0:
         raise ValueError("max_repeat_spread must be finite and nonnegative")
     if not 0 < args.max_bad_pixel_fraction <= 1:
@@ -585,8 +597,10 @@ def check_conservation(
     )
     np.testing.assert_allclose(scaled.sum(axis=0), group["accumulators"])
     np.testing.assert_allclose(np.mean(np.log(final["frame_gains"])), 0, atol=1e-12)
-    if scale_fit["n_components"] != 1 or scale_fit["n_positions"] != len(
-        final["frame_gains"]
+    if scale_fit["n_positions"] != len(final["frame_gains"]):
+        raise ValueError("Every position must have a fitted scale")
+    if scale_fit["n_components"] != 1 and (
+        scale_fit.get("settings", {}).get("prior_sigma") is None
     ):
         raise ValueError("All positions must be connected in the overlap graph")
     totals = group["accumulators"]
@@ -1247,9 +1261,18 @@ def process_point(
                 minimum_pixel_weight=args.overlap_min_pixels,
                 minimum_overlap_bins=args.overlap_min_bins,
                 fractional_floor=args.overlap_floor,
+                prior_sigma=args.overlap_prior_sigma or None,
             )
             final = workflow.apply_position_scales(unity, scale_fit["frame_gains"])
             data["position_scale_refinement"] = scale_fit
+            if scale_fit["n_components"] > 1:
+                largest = max(scale_fit["components"], key=len)
+                held = sorted(set(range(scale_fit["n_positions"])) - set(largest))
+                context.warn(
+                    f"{len(held)} of {scale_fit['n_positions']} positions share no "
+                    "usable overlap with the rest (too few counts or bins), so "
+                    f"their scales are held near 1 by the prior: positions {held}"
+                )
             data["integrity_checks"] = check_conservation(unity, final, scale_fit)
             if data["integrity_checks"]["unsupported_bins"]:
                 context.warn(

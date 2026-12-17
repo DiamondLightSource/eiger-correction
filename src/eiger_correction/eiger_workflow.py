@@ -1126,28 +1126,45 @@ def _position_accumulators(group: Mapping[str, Any]) -> FloatArray:
     return frames
 
 
+#: Prior on each position's log intensity scale (refine_position_scales)
+POSITION_PRIOR_SIGMA = 0.05
+
+
 def refine_position_scales(
     group: Mapping[str, Any],
     *,
     minimum_pixel_weight: float = 100,
     minimum_overlap_bins: int = 20,
     fractional_floor: float = 0.003,
+    prior_sigma: float | None = POSITION_PRIOR_SIGMA,
 ) -> Payload:
     """Fit one positive intensity divisor per position from same-bin overlaps.
 
     ``group`` is a process_scan merged_2theta payload, integrated with UNITY
     frame gains. This is a required caller precondition: a group alone does
     not carry the processed-level gain provenance. No merged intensity, fit
-    range restriction, smoothing, prior, bounds or Q-dependent fit is used.
+    range restriction, smoothing, bounds or Q-dependent fit is used.
 
-    Each pair contributes one edge: the inverse-log-variance weighted mean
-    of log(I_i)-log(I_j). Its bin variance is V_i/S_i**2 + V_j/S_j**2
-    + fractional_floor**2, where S and V are the signal/variance accumulators.
-    The floor is strictly positive so zero raw variance remains well-defined.
-    Invalid/nonpositive intensities, negative/nonfinite variances, nonpositive
-    normalizations and insufficient pixel weights are excluded per sample.
-    Every position must belong to one connected overlap graph (at least two
-    positions); otherwise ValueError is raised without fallback.
+    Each pair contributes one edge, the log ratio of the two positions'
+    intensities summed over their shared bins with common weights
+    w = 1/(1/N_i + 1/N_j) (N the normalisation accumulators):
+    delta_ij = log(sum w I_i / sum w I_j). It is exact for a pure scale
+    difference, and unlike a mean of log ratios it stays unbiased when bins
+    hold only a few counts (empty bins are kept). Its variance is
+    var(sum w I_i)/(sum w I_i)**2 + the same for j + fractional_floor**2 /
+    n_bins, with var(I) = V/N**2 from the variance accumulators.
+    Negative/nonfinite variances, nonpositive normalizations and insufficient
+    pixel weights are excluded per sample; pairs whose shared bins hold no
+    signal give no edge.
+
+    ``prior_sigma`` adds a weak prior, log(g) = 0 with that standard
+    deviation, to every position: negligible against strong overlaps, it
+    damps the random walk of noisy edges along a weak scan and holds positions
+    without usable overlaps at 1, so a weak scan degrades towards unit gains
+    instead of failing (vaxadium plan decision 11). Disconnected positions
+    are then reported in ``components``, not raised. ``None`` removes the
+    prior: every position must then belong to one connected overlap graph
+    (at least two positions), otherwise ValueError is raised.
 
     Weighted graph least squares solves log(g_i)-log(g_j)=delta_ij, with
     equal-position mean log(g)=0, so I_i/g_i is on a common scale. Edges share
@@ -1173,6 +1190,8 @@ def refine_position_scales(
         or minimum_overlap_bins < 1
     ):
         raise ValueError("minimum_overlap_bins must be a positive integer")
+    if prior_sigma is not None and (not np.isfinite(prior_sigma) or prior_sigma <= 0):
+        raise ValueError("prior_sigma must be None or finite and positive")
     with np.errstate(over="ignore", under="ignore", divide="ignore"):
         floor_variance = np.square(float(fractional_floor))
         inverse_floor = np.divide(1.0, floor_variance)
@@ -1190,42 +1209,39 @@ def refine_position_scales(
     signal, normalization, variance, count = (frames[:, index] for index in range(4))
     valid = (
         np.all(np.isfinite(frames), axis=1)
-        & (signal > 0)
+        & (signal >= 0)
         & (normalization > 0)
         & (variance >= 0)
         & (count >= minimum_pixel_weight)
     )
     with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
-        intensity = signal / normalization
-        relative_variance = (np.sqrt(variance) / signal) ** 2
-    valid &= np.isfinite(intensity) & (intensity > 0) & np.isfinite(relative_variance)
-    log_intensity = np.zeros_like(intensity)
-    np.log(intensity, out=log_intensity, where=valid)
+        intensity = np.where(valid, signal / normalization, 0.0)
+        intensity_variance = np.where(valid, variance / normalization**2, 0.0)
     edges: list[dict[str, Any]] = []
     neighbors: list[set[int]] = [set() for _ in range(n_positions)]
     for i in range(n_positions):
         for j in range(i + 1, n_positions):
-            with np.errstate(
-                over="ignore", under="ignore", divide="ignore", invalid="ignore"
-            ):
-                log_variance = (
-                    relative_variance[i] + relative_variance[j] + floor_variance
-                )
-                bin_weight = 1.0 / log_variance
-            selected = valid[i] & valid[j] & np.isfinite(bin_weight) & (bin_weight > 0)
+            selected = valid[i] & valid[j]
             n_bins = int(selected.sum())
             if n_bins < minimum_overlap_bins:
                 continue
-            weights = bin_weight[selected]
-            weight = float(weights.sum())
-            if not np.isfinite(weight):
-                raise ValueError("Nonfinite total overlap edge weight")
-            delta = float(
-                np.dot(
-                    weights / weight,
-                    log_intensity[i, selected] - log_intensity[j, selected],
+            with np.errstate(over="ignore", under="ignore", divide="ignore"):
+                w = 1.0 / (
+                    1.0 / normalization[i, selected] + 1.0 / normalization[j, selected]
                 )
-            )
+                sum_i = float(np.dot(w, intensity[i, selected]))
+                sum_j = float(np.dot(w, intensity[j, selected]))
+                if not (sum_i > 0 and sum_j > 0):
+                    continue  # no signal shared: no information
+                log_variance = (
+                    float(np.dot(w**2, intensity_variance[i, selected])) / sum_i**2
+                    + float(np.dot(w**2, intensity_variance[j, selected])) / sum_j**2
+                    + floor_variance / n_bins
+                )
+                weight = 1.0 / log_variance
+            if not np.isfinite(weight) or weight <= 0:
+                raise ValueError("Nonfinite total overlap edge weight")
+            delta = float(np.log(sum_i / sum_j))
             edges.append(
                 {"i": i, "j": j, "n_bins": n_bins, "delta": delta, "weight": weight}
             )
@@ -1245,7 +1261,7 @@ def refine_position_scales(
             unseen.difference_update(discovered)
             pending.extend(sorted(discovered))
         components.append(sorted(component))
-    if len(components) != 1:
+    if len(components) != 1 and prior_sigma is None:
         unsupported = [i for i in range(n_positions) if not neighbors[i]]
         raise ValueError(
             f"Disconnected overlap graph: components={components}; "
@@ -1256,16 +1272,30 @@ def refine_position_scales(
     for row, edge in enumerate(edges):
         design[row, edge["i"]] = 1.0
         design[row, edge["j"]] = -1.0
-    weights = np.array([edge["weight"] for edge in edges])
-    delta = np.array([edge["delta"] for edge in edges])
-    root_weight = np.sqrt(weights / weights.max())
-    # Anchor the last position for the solve, then impose the equal-log gauge.
-    solution, _, rank, _ = np.linalg.lstsq(
-        design[:, :-1] * root_weight[:, None], delta * root_weight, rcond=None
-    )
-    if rank != n_positions - 1:
-        raise ValueError("Overlap graph is numerically rank deficient")
-    log_gains = np.r_[solution, 0.0]
+    weights = np.array([edge["weight"] for edge in edges], dtype=float)
+    delta = np.array([edge["delta"] for edge in edges], dtype=float)
+    if prior_sigma is None:
+        root_weight = np.sqrt(weights / weights.max())
+        # Anchor the last position for the solve, then impose the gauge.
+        solution, _, rank, _ = np.linalg.lstsq(
+            design[:, :-1] * root_weight[:, None], delta * root_weight, rcond=None
+        )
+        if rank != n_positions - 1:
+            raise ValueError("Overlap graph is numerically rank deficient")
+        log_gains = np.r_[solution, 0.0]
+    else:
+        # Every position also observes log(g) = 0 with weight 1/prior_sigma**2
+        prior_weight = 1.0 / prior_sigma**2
+        scale = max(float(weights.max(initial=0.0)), prior_weight)
+        rows = np.vstack((design, np.eye(n_positions)))
+        root_weight = np.sqrt(
+            np.r_[weights, np.full(n_positions, prior_weight)] / scale
+        )
+        log_gains, *_ = np.linalg.lstsq(
+            rows * root_weight[:, None],
+            np.r_[delta, np.zeros(n_positions)] * root_weight,
+            rcond=None,
+        )
     log_gains -= log_gains.mean()
     with np.errstate(over="ignore", under="ignore"):
         gains = np.exp(log_gains)
@@ -1274,8 +1304,7 @@ def refine_position_scales(
     residual = delta - design @ log_gains
     for edge, after in zip(edges, residual, strict=True):
         edge.update({"residual_before": edge["delta"], "residual_after": float(after)})
-    normalized_weights = weights / weights.max()
-    normalized_weights /= normalized_weights.sum()
+    normalized_weights = weights / weights.sum() if edges else np.zeros(0, dtype=float)
     return {
         "frame_gains": gains,
         "edges": edges,
@@ -1286,8 +1315,8 @@ def refine_position_scales(
         "position_valid_bins": valid.sum(axis=1).tolist(),
         "position_edge_counts": [len(adjacent) for adjacent in neighbors],
         "n_pair_bins": sum(edge["n_bins"] for edge in edges),
-        "edge_rms_before": float(np.sqrt(np.mean(delta**2))),
-        "edge_rms_after": float(np.sqrt(np.mean(residual**2))),
+        "edge_rms_before": float(np.sqrt(np.mean(delta**2))) if edges else 0.0,
+        "edge_rms_after": float(np.sqrt(np.mean(residual**2))) if edges else 0.0,
         "weighted_edge_rms_before": float(
             np.sqrt(np.dot(normalized_weights, delta**2))
         ),
@@ -1298,6 +1327,7 @@ def refine_position_scales(
             "minimum_pixel_weight": float(minimum_pixel_weight),
             "minimum_overlap_bins": int(minimum_overlap_bins),
             "fractional_floor": float(fractional_floor),
+            "prior_sigma": None if prior_sigma is None else float(prior_sigma),
         },
         "gauge": "equal-position mean log(frame_gains) = 0",
         "uncertainty": "Correlated overlap edges; no calibrated scale standard errors",
