@@ -359,3 +359,86 @@ class RepeatFrameStabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def weak_scan_cache(level, seed=0, npt=32, positions=16, per_sensor=48):
+    """A synthetic sweep at ``level`` counts per pixel per position: true
+    pixel and sensor gains, and a per-pixel normalisation (solid angle,
+    polarisation, efficiency) spread of +/-0.3 in log"""
+    rng = np.random.default_rng(seed)
+    sensor_ids = np.repeat(np.arange(8), per_sensor).reshape(8, per_sensor)
+    n = sensor_ids.size
+    true = rng.normal(0, 0.05, n)
+    log_norm = rng.uniform(-0.3, 0.3, n)
+    profile = np.log(level) + 0.3 * np.sin(np.linspace(0, 6, npt))
+    base_bins = np.arange(n) * npt // n
+    cache = {}
+    for k in range(positions):
+        bins = (base_bins + 3 * k) % npt
+        cache[k] = {
+            "pixels": np.arange(n, dtype=np.int32),
+            "bins": bins.astype(np.uint16),
+            "counts": rng.poisson(np.exp(profile[bins] + true + log_norm)).astype(
+                np.float32
+            ),
+            "log_norm": log_norm.astype(np.float32),
+        }
+    return cache, sensor_ids, true, log_norm
+
+
+class WeakScanFitTests(unittest.TestCase):
+    """Weak scans (empty capillary, empty instrument) are self-corrected too
+    (decision 11): the fit must complete and pull gains towards 1, without
+    inventing a pattern from the per-pixel normalisation."""
+
+    def fit(self, level):
+        cache, sensor_ids, true, log_norm = weak_scan_cache(level)
+        with patch("builtins.print"):
+            fit = workflow.fit_response(
+                cache, np.arange(len(cache)), sensor_ids, len(cache), npt=32
+            )
+        fitted = np.log(fit["pixel_divisor"]).ravel()
+        fitted -= fitted.mean()
+        return fit, fitted, true - true.mean(), log_norm
+
+    def test_strong_scan_recovers_pixel_gains(self):
+        fit, fitted, true, _ = self.fit(1000.0)
+        self.assertFalse(fit["bad_pixel_mask"].any())
+        self.assertGreater(np.polyfit(true, fitted, 1)[0], 0.95)
+
+    def test_weak_scan_completes_and_shrinks_towards_unity(self):
+        for level in (1.0, 0.1, 0.01):
+            with self.subTest(level=level):
+                fit, fitted, true, log_norm = self.fit(level)
+                self.assertFalse(fit["bad_pixel_mask"].any())
+                self.assertLess(np.polyfit(true, fitted, 1)[0], 0.3)
+                # no pattern from the normalisation: log(N + 0.5) averaging
+                # gave a slope of about -0.07 here
+                self.assertLess(abs(np.polyfit(log_norm, fitted, 1)[0]), 0.01)
+
+    def test_almost_empty_scan_leaves_gains_near_unity(self):
+        _, fitted, _, _ = self.fit(0.01)
+        self.assertLess(np.std(fitted), 0.01)
+
+
+class CountZTests(unittest.TestCase):
+    def test_empty_and_single_counts_are_not_outliers_at_low_rates(self):
+        for predicted in (1e-4, 1e-2, 0.1):
+            with self.subTest(predicted=predicted):
+                z = workflow.count_z(np.array([0.0, 1.0, 2.0]), predicted, 0.003)
+                self.assertTrue(np.all(np.abs(z) < 5))
+
+    def test_near_unit_variance_from_a_few_counts(self):
+        rng = np.random.default_rng(0)
+        for mean in (5.0, 100.0, 1e4):
+            with self.subTest(mean=mean):
+                counts = rng.poisson(mean, 200_000)
+                z = workflow.count_z(counts, np.full(counts.size, mean), 0.0)
+                self.assertAlmostEqual(float(np.std(z)), 1.0, delta=0.05)
+
+    def test_matches_the_log_residual_at_high_counts(self):
+        predicted, floor = 1e4, 0.003
+        counts = predicted * 1.01
+        log_z = np.log(counts / predicted) / np.sqrt(1 / predicted + floor**2)
+        z = workflow.count_z(counts, predicted, floor)
+        self.assertAlmostEqual(float(z), float(log_z), delta=0.02 * float(log_z))

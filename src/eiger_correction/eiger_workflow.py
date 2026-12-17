@@ -696,6 +696,63 @@ class DetectorFitError(ValueError):
 MAX_BAD_PIXEL_FRACTION = 0.05
 
 
+#: Counts a pooled profile window should hold (see _profile_log)
+PROFILE_WINDOW_COUNTS = 25.0
+
+
+def _profile_log(
+    counts: FloatArray, expected: FloatArray, supported: BoolArray
+) -> FloatArray:
+    """The common log profile per Q bin as a ratio of sums, counts over the
+    expected counts without the profile.
+
+    Where a bin holds few counts, neighbouring supported bins are pooled
+    (symmetrically, widening until the window holds PROFILE_WINDOW_COUNTS),
+    so that sparse data give a smooth, unbiased profile instead of the
+    log-of-small-counts bias. Bins without geometric support are interpolated.
+    """
+    npt = counts.size
+    where = np.flatnonzero(supported)
+    c, e = counts[where], expected[where]
+    cum_c = np.concatenate(([0.0], np.cumsum(c)))
+    cum_e = np.concatenate(([0.0], np.cumsum(e)))
+    n = where.size
+    ratio = np.full(n, np.nan)
+    pending = np.ones(n, dtype=bool)
+    half = 0
+    while pending.any():
+        k = np.flatnonzero(pending)
+        lo = np.maximum(k - half, 0)
+        hi = np.minimum(k + half + 1, n)
+        window_c = cum_c[hi] - cum_c[lo]
+        window_e = cum_e[hi] - cum_e[lo]
+        done = (window_c >= PROFILE_WINDOW_COUNTS) | ((lo == 0) & (hi == n))
+        ratio[k[done]] = (window_c[done] + 0.5) / window_e[done]
+        pending[k[done]] = False
+        half = max(1, 2 * half)
+    log_ratio = np.log(ratio)
+    return np.interp(np.arange(npt), where, log_ratio)
+
+
+def count_z(
+    counts: ArrayLike, predicted: ArrayLike, fractional_floor: float
+) -> FloatArray:
+    """Residual of counts against their predicted mean, for robust weights
+    and outlier rejection.
+
+    Uses the Anscombe transform 2*sqrt(N + 3/8), with the fractional floor
+    adding the model's relative uncertainty. At high counts it equals the
+    log-space residual over sqrt(1/predicted + floor**2). Below about one count
+    it is compressed (its spread is under 1), so an empty pixel, or a single
+    count, where the model expects a tiny fraction of a count is not mistaken
+    for an outlier, as it is by a residual of log(N + 0.5).
+    """
+    counts = np.asarray(counts, dtype=float)
+    predicted = np.asarray(predicted, dtype=float)
+    anscombe = 2 * (np.sqrt(counts + 0.375) - np.sqrt(predicted + 0.375))
+    return anscombe / np.sqrt(1 + predicted * fractional_floor**2)
+
+
 def fit_response(
     cache: Cache,
     indices: ArrayLike,
@@ -735,24 +792,19 @@ def fit_response(
     pixel_log = np.zeros(sensor_ids.size)
     sensor_log = np.zeros(8)
     frame_log = np.zeros(frame_count)
-    profile_log = np.zeros(npt)
-    profile_sum = np.zeros(npt)
-    profile_weight = np.zeros(npt)
+    profile_counts, profile_expected = np.zeros(npt), np.zeros(npt)
     for index in indices:
         frame = cache[int(index)]
-        observed = np.log(frame["counts"] + 0.5) - frame["log_norm"]
-        weight = 1 / (1 / (frame["counts"] + 0.5) + fractional_floor**2)
-        profile_sum += np.bincount(
-            frame["bins"], weights=weight * observed, minlength=npt
+        profile_counts += np.bincount(
+            frame["bins"], weights=frame["counts"], minlength=npt
         )
-        profile_weight += np.bincount(frame["bins"], weights=weight, minlength=npt)
-    supported = profile_weight > 0
+        profile_expected += np.bincount(
+            frame["bins"], weights=np.exp(frame["log_norm"]), minlength=npt
+        )
+    supported = profile_expected > 0
     if supported.sum() < npt // 2:
         raise ValueError("Insufficient fitting-q support")
-    profile_log[supported] = profile_sum[supported] / profile_weight[supported]
-    profile_log = np.interp(
-        np.arange(npt), np.flatnonzero(supported), profile_log[supported]
-    )
+    profile_log = _profile_log(profile_counts, profile_expected, supported)
     history: list[dict[str, float]] = []
     for iteration in range(iterations):
         previous_pixel, previous_sensor, previous_frame = (
@@ -761,13 +813,13 @@ def fit_response(
             frame_log.copy(),
         )
         weights_by_frame: dict[int, FloatArray] = {}
-        profile_sum[:] = profile_weight[:] = 0
+        count_weights_by_frame: dict[int, FloatArray] = {}
+        profile_counts[:] = profile_expected[:] = 0
         for index in indices:
             index = int(index)
             frame = cache[index]
             pixels, bins = frame["pixels"], frame["bins"]
             sensors = sensors_flat[pixels]
-            observed = np.log(frame["counts"] + 0.5) - frame["log_norm"]
             model = (
                 profile_log[bins]
                 + pixel_log[pixels]
@@ -776,42 +828,81 @@ def fit_response(
             )
             predicted = np.exp(np.clip(model + frame["log_norm"], -10, 30))
             scale = np.sqrt(1 / np.maximum(predicted, 1) + fractional_floor**2)
-            z = (observed - model) / scale
-            weights = 1 / scale**2 * np.minimum(1, 2 / np.maximum(np.abs(z), 1e-12))
+            z = count_z(frame["counts"], predicted, fractional_floor)
+            robust = np.minimum(1, 2 / np.maximum(np.abs(z), 1e-12))
             if iteration >= 2:
-                weights[np.abs(z) > reject_z] = 0
+                robust[np.abs(z) > reject_z] = 0
+            weights = robust / scale**2
             weights_by_frame[index] = weights
-            residual = (
-                observed - pixel_log[pixels] - sensor_log[sensors] - frame_log[index]
+            # For the gain updates: per-count weights, capped by the floor
+            count_weights_by_frame[index] = robust / (
+                1 + predicted * fractional_floor**2
             )
-            profile_sum += np.bincount(bins, weights=weights * residual, minlength=npt)
-            profile_weight += np.bincount(bins, weights=weights, minlength=npt)
-        supported = profile_weight > 0
-        profile_log[supported] = profile_sum[supported] / profile_weight[supported]
-        profile_log = np.interp(
-            np.arange(npt), np.flatnonzero(supported), profile_log[supported]
+            v = count_weights_by_frame[index]
+            profile_counts += np.bincount(
+                bins, weights=v * frame["counts"], minlength=npt
+            )
+            profile_expected += np.bincount(
+                bins,
+                weights=v
+                * np.exp(
+                    np.clip(
+                        frame["log_norm"]
+                        + pixel_log[pixels]
+                        + sensor_log[sensors]
+                        + frame_log[index],
+                        -30,
+                        30,
+                    )
+                ),
+                minlength=npt,
+            )
+        supported = profile_expected > 0
+        profile_log = _profile_log(profile_counts, profile_expected, supported)
+        # Pixel gains as a ratio of sums, log((sum vN + s) / (sum v lambda + s)),
+        # with lambda the model without the pixel term and s = shrink_weight
+        # pseudo-counts. It equals the log-space weighted mean to first order
+        # at high counts, but stays unbiased at low counts, where the mean of
+        # log(N + 0.5) does not follow the expected rate and would leave a
+        # spurious, normalisation-shaped gain pattern; and it shrinks a pixel
+        # towards gain 1 in proportion to the counts it actually collected.
+        pixel_counts, pixel_expected = (
+            np.zeros(sensor_ids.size),
+            np.zeros(sensor_ids.size),
         )
-        pixel_sum, pixel_weight = np.zeros(sensor_ids.size), np.zeros(sensor_ids.size)
+        pixel_weight = np.zeros(sensor_ids.size)
         observations = np.zeros(sensor_ids.size, dtype=np.uint32)
         for index in indices:
             index = int(index)
             frame = cache[index]
             pixels, bins = frame["pixels"], frame["bins"]
             weights = weights_by_frame[index]
-            residual = (
-                np.log(frame["counts"] + 0.5)
-                - frame["log_norm"]
-                - profile_log[bins]
-                - sensor_log[sensors_flat[pixels]]
-                - frame_log[index]
+            v = count_weights_by_frame[index]
+            expected = np.exp(
+                np.clip(
+                    frame["log_norm"]
+                    + profile_log[bins]
+                    + sensor_log[sensors_flat[pixels]]
+                    + frame_log[index],
+                    -30,
+                    30,
+                )
             )
-            pixel_sum[pixels] += weights * residual
+            pixel_counts += np.bincount(
+                pixels, weights=v * frame["counts"], minlength=sensor_ids.size
+            )
+            pixel_expected += np.bincount(
+                pixels, weights=v * expected, minlength=sensor_ids.size
+            )
             pixel_weight[pixels] += weights
             observations[pixels] += weights > 0
         usable = observations >= minimum_observations
         pixel_log[:] = 0
         pixel_log[usable] = np.clip(
-            pixel_sum[usable] / (pixel_weight[usable] + shrink_weight),
+            np.log(
+                (pixel_counts[usable] + shrink_weight)
+                / (pixel_expected[usable] + shrink_weight)
+            ),
             -pixel_gain_clip,
             pixel_gain_clip,
         )
@@ -826,26 +917,32 @@ def fit_response(
             offset = np.average(pixel_log[selected], weights=pixel_weight[selected])
             pixel_log[selected] -= offset
             sensor_log[sensor_index] += offset
-        sensor_sum, sensor_weight = np.zeros(8), np.zeros(8)
+        sensor_counts, sensor_expected = np.zeros(8), np.zeros(8)
         for index in indices:
             index = int(index)
             frame = cache[index]
             pixels, bins = frame["pixels"], frame["bins"]
-            weights = weights_by_frame[index]
-            residual = (
-                np.log(frame["counts"] + 0.5)
-                - frame["log_norm"]
-                - profile_log[bins]
-                - pixel_log[pixels]
-                - frame_log[index]
+            v = count_weights_by_frame[index]
+            expected = np.exp(
+                np.clip(
+                    frame["log_norm"]
+                    + profile_log[bins]
+                    + pixel_log[pixels]
+                    + frame_log[index],
+                    -30,
+                    30,
+                )
             )
-            sensor_sum += np.bincount(
-                sensors_flat[pixels], weights=weights * residual, minlength=8
+            sensor_counts += np.bincount(
+                sensors_flat[pixels], weights=v * frame["counts"], minlength=8
             )
-            sensor_weight += np.bincount(
-                sensors_flat[pixels], weights=weights, minlength=8
+            sensor_expected += np.bincount(
+                sensors_flat[pixels], weights=v * expected, minlength=8
             )
-        sensor_log = np.clip(sensor_sum / (sensor_weight + 1 / 0.05**2), -0.10, 0.10)
+        prior = 1 / 0.05**2  # pseudo-counts: sensor gains within a few %
+        sensor_log = np.clip(
+            np.log((sensor_counts + prior) / (sensor_expected + prior)), -0.10, 0.10
+        )
         offset = sensor_log.mean()
         sensor_log -= offset
         profile_log += offset
@@ -854,17 +951,23 @@ def fit_response(
                 index = int(index)
                 frame = cache[index]
                 pixels, bins = frame["pixels"], frame["bins"]
-                weights = weights_by_frame[index]
-                residual = (
-                    np.log(frame["counts"] + 0.5)
-                    - frame["log_norm"]
-                    - profile_log[bins]
-                    - pixel_log[pixels]
-                    - sensor_log[sensors_flat[pixels]]
+                v = count_weights_by_frame[index]
+                expected = np.exp(
+                    np.clip(
+                        frame["log_norm"]
+                        + profile_log[bins]
+                        + pixel_log[pixels]
+                        + sensor_log[sensors_flat[pixels]],
+                        -30,
+                        30,
+                    )
                 )
+                prior = 1 / frame_prior_sigma**2  # pseudo-counts
                 frame_log[index] = np.clip(
-                    np.sum(weights * residual)
-                    / (weights.sum() + 1 / frame_prior_sigma**2),
+                    np.log(
+                        (np.sum(v * frame["counts"]) + prior)
+                        / (np.sum(v * expected) + prior)
+                    ),
                     -0.05,
                     0.05,
                 )
@@ -893,18 +996,15 @@ def fit_response(
     for index in indices:
         frame = cache[int(index)]
         pixels, bins = frame["pixels"], frame["bins"]
-        observed = np.log(frame["counts"] + 0.5) - frame["log_norm"]
         model = (
             profile_log[bins]
             + pixel_log[pixels]
             + sensor_log[sensors_flat[pixels]]
             + frame_log[index]
         )
-        scale = np.sqrt(
-            1 / np.maximum(np.exp(np.clip(model + frame["log_norm"], -10, 30)), 1)
-            + fractional_floor**2
-        )
-        rejected[pixels] += np.abs((observed - model) / scale) > reject_z
+        predicted = np.exp(np.clip(model + frame["log_norm"], -10, 30))
+        z = count_z(frame["counts"], predicted, fractional_floor)
+        rejected[pixels] += np.abs(z) > reject_z
         observed_count[pixels] += 1
     fraction = np.divide(
         rejected,
