@@ -225,6 +225,75 @@ class AzimuthTests(unittest.TestCase):
         scaled = workflow.apply_position_scales(processed, np.array([0.9, 1.1]))
         self.assertEqual(scaled["azimuth_range_deg"], (67.5, 112.5))
 
+    def test_subwedges_are_the_two_halves_and_stay_out_of_the_groups(self):
+        # one pixel in each half of the 67.5-112.5 wedge, one outside it
+        model = self.model({0.0: [[80.0, 100.0, 0.0]], 40.0: [[80.0, 100.0, 0.0]]})
+        model.geometry.wavelength = 1e-11
+        scan = stub(
+            shape=model.shape,
+            angles=np.array([0.0, 40.0]),
+            i0=np.ones(2),
+            native_mask=np.zeros(model.shape, bool),
+            detector_path="unused.h5",
+            detector_dataset="data",
+        )
+        calibration = {
+            "fit_settings": {"q_range": (200, 400)},
+            "base_mask": scan.native_mask,
+            "bad_pixel_mask": np.zeros(model.shape, bool),
+            "combined_divisor": np.ones(model.shape),
+        }
+
+        def integrate(counts, npt, **kwargs):
+            kept = ~kwargs["mask"]
+            return stub(
+                radial=np.arange(npt, dtype=float),
+                sum_signal=np.full(npt, counts[kept].sum()),
+                sum_normalization=np.full(npt, kept.sum(), dtype=float),
+                sum_variance=np.full(npt, kwargs["variance"][kept].sum()),
+                count=np.full(npt, kept.sum(), dtype=float),
+            )
+
+        original_arrays = model.arrays
+
+        def arrays(angle):
+            integrator, *rest = original_arrays(angle)
+            integrator.integrate1d = integrate
+            return integrator, *rest
+
+        model.arrays = arrays
+        with patch.object(workflow.h5py, "File") as source:
+            source.return_value.__enter__.return_value = {
+                "data": np.array([[[10.0, 30.0, 999.0]], [[10.0, 30.0, 999.0]]])
+            }
+            processed = workflow.process_scan(
+                scan, calibration, model, q_npt=4, theta_npt=4, subwedges=True
+            )
+        self.assertEqual(sorted(processed["groups"]), ["merged_2theta", "merged_q"])
+        halves = processed["subwedges"]
+        self.assertEqual(halves["low"]["wedge"], (67.5, 90.0))
+        self.assertEqual(halves["high"]["wedge"], (90.0, 112.5))
+        np.testing.assert_allclose(halves["low"]["intensity"], 10.0)
+        np.testing.assert_allclose(halves["high"]["intensity"], 30.0)
+        np.testing.assert_allclose(processed["groups"]["merged_q"]["intensity"], 20.0)
+        scaled = workflow.apply_position_scales(
+            {"groups": halves, "frame_gains": processed["frame_gains"]},
+            np.array([0.5, 0.5]),
+        )["groups"]
+        np.testing.assert_allclose(scaled["low"]["intensity"], 20.0)
+
+    def test_split_wedge(self):
+        self.assertEqual(
+            workflow.split_wedge((67.5, 112.5)),
+            {"low": (67.5, 90.0), "high": (90.0, 112.5)},
+        )
+        self.assertEqual(
+            workflow.split_wedge((-112.5, -67.5)),
+            {"low": (-112.5, -90.0), "high": (-90.0, -67.5)},
+        )
+        self.assertIsNone(workflow.split_wedge(None))
+        self.assertIsNone(workflow.split_wedge((-22.5, 22.5)))
+
     def test_calibration_reload_restores_wedge_and_legacy_default(self):
         scan = stub(
             energy_kev=80.0,

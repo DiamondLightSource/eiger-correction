@@ -22,7 +22,7 @@ import h5py
 import numpy as np
 from numpy.typing import NDArray
 
-from eiger_correction import __version__, detector_health, reduced
+from eiger_correction import __version__, anisotropy, detector_health, reduced
 from eiger_correction.constants import CDTE_DENSITY_G_CM3
 from eiger_correction.eiger_report import write_markdown_report
 
@@ -261,6 +261,16 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     result.add_argument(
+        "--max-wedge-asymmetry",
+        type=float,
+        default=0.02,
+        help=(
+            "Warn when the two halves of the azimuth wedge differ by more than "
+            "this fraction (and 5 sigma) in any 2 A^-1 Q band: texture or a "
+            "spotty sample; 0 disables the check and its extra integrations"
+        ),
+    )
+    result.add_argument(
         "--density",
         type=float,
         default=CDTE_DENSITY_G_CM3,
@@ -415,6 +425,8 @@ def check_arguments(args: argparse.Namespace) -> None:
         raise ValueError("angle_tolerance must be finite and nonnegative")
     if not np.isfinite(args.min_beam_counts) or args.min_beam_counts < 0:
         raise ValueError("min_beam_counts must be finite and nonnegative")
+    if not np.isfinite(args.max_wedge_asymmetry) or args.max_wedge_asymmetry < 0:
+        raise ValueError("max_wedge_asymmetry must be finite and nonnegative")
     if not np.isfinite(args.max_repeat_spread) or args.max_repeat_spread < 0:
         raise ValueError("max_repeat_spread must be finite and nonnegative")
     if not 0 < args.max_bad_pixel_fraction <= 1:
@@ -612,8 +624,12 @@ def integrate_output(
     q_step: float,
     gains: NDArray[np.floating[Any]],
     saturation: float = np.inf,
+    subwedges: bool = False,
 ) -> Payload:
-    """Integrate final grids with frozen corrections; never refit on cropped data."""
+    """Integrate final grids with frozen corrections; never refit on cropped data.
+
+    With ``subwedges``, also the two halves of the azimuth wedge on the Q grid,
+    scaled by the same gains, in ``subwedges`` (for the anisotropy check)."""
     import eiger_correction.eiger_workflow as workflow
 
     q_max_nm = (
@@ -636,13 +652,57 @@ def integrate_output(
         theta_npt=radial_bins(theta_range, theta_step),
         theta_range=theta_range,
         saturation=saturation,
+        subwedges=subwedges,
     )
     # Results are redundant once the merge and per-position accumulators exist.
     unity.pop("results", None)
+    halves = unity.get("subwedges", {})
     output = workflow.apply_position_scales(unity, gains)
-    output["groups"]["merged_q"]["axis"] = output["groups"]["merged_q"]["axis"] / 10
-    output["groups"]["merged_q"]["unit"] = "q_A^-1"
+    output["subwedges"] = (
+        workflow.apply_position_scales(
+            {"groups": halves, "frame_gains": unity["frame_gains"]}, gains
+        )["groups"]
+        if halves
+        else {}
+    )
+    for group in (output["groups"]["merged_q"], *output["subwedges"].values()):
+        group["axis"] = group["axis"] / 10
+        group["unit"] = "q_A^-1"
     return output
+
+
+def check_anisotropy(
+    halves: Mapping[str, Any],
+    azimuth: tuple[float, float] | None,
+    max_asymmetry: float,
+) -> dict[str, Any]:
+    """Compare the two halves of the azimuth wedge (anisotropy.py)."""
+    if max_asymmetry <= 0:
+        return {"status": "disabled"}
+    import eiger_correction.eiger_workflow as workflow
+
+    if azimuth is None:
+        return {"status": "not_applicable", "reason": "all azimuths (--all-azimuths)"}
+    if workflow.split_wedge(azimuth) is None:
+        return {
+            "status": "not_applicable",
+            "reason": "the azimuth wedge is not centred on the vertical plane, so "
+            "its halves are not mirror images",
+        }
+    if not halves:
+        raise ValueError("the two halves of the azimuth wedge were not integrated")
+    low, high = halves["low"], halves["high"]
+    result = anisotropy.compare(
+        low["axis"],
+        low["intensity"],
+        high["intensity"],
+        low["sigma"],
+        high["sigma"],
+        max_asymmetry,
+    )
+    result["wedges_chi_deg"] = {"low": low["wedge"], "high": high["wedge"]}
+    result["status"] = "warning" if result["warning"] else "passed"
+    return result
 
 
 def raw_audit(
@@ -1225,8 +1285,15 @@ def process_point(
                 args.two_theta_step_size,
                 args.q_step_size,
                 final["frame_gains"],
+                subwedges=args.max_wedge_asymmetry > 0,
             )
             data["output_theta_range_deg"] = output_range
+        with context.stage("anisotropy"):
+            data["anisotropy"] = check_anisotropy(
+                output.pop("subwedges", {}), azimuth, args.max_wedge_asymmetry
+            )
+            if data["anisotropy"].get("warning"):
+                context.warn(data["anisotropy"]["warning"])
         with context.stage("exports"):
             settings.update(
                 position_scale_model="two_stage_overlap",
