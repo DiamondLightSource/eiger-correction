@@ -74,6 +74,13 @@ class Scan:
     # Detector-file frame index of each entry in ``angles`` when this scan is a
     # subset (one data point of a multi-point scan); None means 0..n-1.
     source_frames: IntArray | None = None
+    # The detector's lower energy threshold (keV): photons below it are not
+    # counted. None when the metadata does not record it.
+    threshold_kev: float | None = None
+
+
+#: The lower energy threshold in the detector metadata file (eV)
+THRESHOLD_PATH = "_dectris/threshold_energy/threshold_1"
 
 
 def source_frame_indices(scan: Scan) -> IntArray:
@@ -154,6 +161,11 @@ def load_scan(
         energy = float(_array(file, "_dectris/incident_energy").reshape(-1)[0]) / 1000
         thickness = float(_array(file, "_dectris/sensor_thickness").reshape(-1)[0])
         material = _text(_array(file, "_dectris/sensor_material").reshape(-1)[0])
+        threshold_kev = (
+            float(_array(file, THRESHOLD_PATH).reshape(-1)[0]) / 1000
+            if THRESHOLD_PATH in file
+            else None
+        )
     with h5py.File(detector_path, "r") as file:
         shape = h5_dataset(file, detector_dataset).shape
     if (
@@ -189,6 +201,7 @@ def load_scan(
         orientation,
         wavelength,
         (shape[1], shape[2]),
+        threshold_kev=threshold_kev,
     )
 
 
@@ -1639,6 +1652,8 @@ def save_calibration(
             "normal_efficiency": model.efficiency,
         }.items():
             physical.attrs[name] = value
+        if scan.threshold_kev is not None:
+            physical.attrs["threshold_kev"] = scan.threshold_kev
         physical.attrs["model"] = (
             "absolute solid angle, pyFAI polarization, xraylib planar "
             "Beer-Lambert CdTe absorption; not measured detector QE"

@@ -835,7 +835,7 @@ class DiagnosticSmokeTests(TemporaryCase):
 class SyntheticExtractionTests(TemporaryCase):
     """Run actual CLI orchestration and calibration/XY/processed HDF5 writers."""
 
-    def synthetic_workflow(self, stack):
+    def synthetic_workflow(self, stack, threshold_kev: float | None = 38.0):
         # Calibration's public loader enforces the real detector shape. No real
         # frames or geometry calculations are needed to exercise its serializer.
         shape = (512, 1028)
@@ -853,6 +853,7 @@ class SyntheticExtractionTests(TemporaryCase):
             1,
             1e-10,
             shape,
+            threshold_kev=threshold_kev,
         )
         with h5py.File(raw.path, "x") as source:
             source["entry/instrument/synchrotron/current"] = np.full(8, 300.0)
@@ -1263,6 +1264,32 @@ class SyntheticExtractionTests(TemporaryCase):
             )
         )
 
+    def test_a_missing_detector_threshold_is_warned_about(self):
+        directory = self.root / "no_threshold"
+        with ExitStack() as stack:
+            self.synthetic_workflow(stack, threshold_kev=None)
+            code = cli_main.main(
+                self.argv(
+                    directory,
+                    "--validation",
+                    "basic",
+                    "--q-step-size",
+                    "1.875",
+                    "--two-theta-step-size",
+                    "6.25",
+                )
+            )
+        report = strict_json(directory / "report.json")
+        self.assertEqual(code, 0, report.get("error", {}).get("traceback"))
+        self.assertIsNone(report["detector_threshold_kev"])
+        self.assertTrue(
+            any("records no energy threshold" in w for w in report["warnings"])
+        )
+        (pattern,) = contract.read(directory / "reduced_pattern.h5")
+        efficiency = pattern.applied.detector_efficiency
+        assert efficiency is not None
+        self.assertIsNone(efficiency.threshold)
+
     def test_end_to_end_uses_embedded_geometry_by_default(self):
         directory = self.root / "embedded_extraction"
         config = {"chosen": "embedded", "wavelength": 1e-10}
@@ -1303,6 +1330,8 @@ class SyntheticExtractionTests(TemporaryCase):
         efficiency = pattern.applied.detector_efficiency
         assert efficiency is not None
         self.assertEqual(efficiency.cross_section, "total")
+        self.assertEqual(efficiency.threshold, 38.0)
+        self.assertEqual(report["detector_threshold_kev"], 38.0)
         self.assertEqual(pattern.provenance["producer"], "eiger-correction")
         self.assertEqual(pattern.provenance["polarization_source"], "default")
         self.assertEqual(pattern.provenance["geometry_source"], "nexus")

@@ -24,7 +24,7 @@ dependencies = [
     "ipykernel>=7.4.0",
     # The reduced pattern contract's reference implementation, shared with the
     # PDF backends; pinned. It lives in the vaxadium repository for now.
-    "i15-1-processing-configuration @ git+https://github.com/DiamondLightSource/vaxadium@bc1648e628cc82bd985bad85151147bddc2fecbe#subdirectory=packages/i15-1-processing-configuration",
+    "i15-1-processing-configuration @ git+https://github.com/DiamondLightSource/vaxadium@941ce7b4fe54e2c3270a66d69a853f9ed1102b86#subdirectory=packages/i15-1-processing-configuration",
 ] # Add project dependencies here, e.g. ["click", "numpy"]
 
 dynamic = ["version"]
