@@ -853,6 +853,7 @@ class SyntheticExtractionTests(TemporaryCase):
             1,
             1e-10,
             shape,
+            threshold_kev=38.0,
         )
         with h5py.File(raw.path, "x") as source:
             source["entry/instrument/synchrotron/current"] = np.full(8, 300.0)
@@ -1303,6 +1304,8 @@ class SyntheticExtractionTests(TemporaryCase):
         efficiency = pattern.applied.detector_efficiency
         assert efficiency is not None
         self.assertEqual(efficiency.cross_section, "total")
+        self.assertEqual(efficiency.threshold, 38.0)
+        self.assertEqual(report["detector_threshold_kev"], 38.0)
         self.assertEqual(pattern.provenance["producer"], "eiger-correction")
         self.assertEqual(pattern.provenance["polarization_source"], "default")
         self.assertEqual(pattern.provenance["geometry_source"], "nexus")

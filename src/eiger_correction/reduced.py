@@ -117,6 +117,9 @@ def _pattern(e, label: str, provenance: Mapping[str, Any]):
                 density=float(phys["density_g_cm3"]),
                 energy=float(phys["energy_kev"]),
                 cross_section=CROSS_SECTION,
+                threshold=(
+                    float(phys["threshold_kev"]) if "threshold_kev" in phys else None
+                ),
             ),
         ),
         provenance={k: str(v) for k, v in provenance.items()},

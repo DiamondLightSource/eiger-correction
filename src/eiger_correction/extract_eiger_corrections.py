@@ -1670,6 +1670,13 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
             raw, geometry, geometry_provenance["geometry_source"], record
         )
         q_max, q_max_source = resolve_q_max(args.scan, args.q_max)
+        record.data["detector_threshold_kev"] = raw.threshold_kev
+        if raw.threshold_kev is None:
+            record.data["warnings"].append(
+                "The detector metadata records no energy threshold "
+                "(_dectris/threshold_energy/threshold_1); PDF backends cannot "
+                "leave out simulated photons the detector did not count"
+            )
         factor, source, warning = resolve_polarization(
             args.polarization, raw.energy_kev
         )
