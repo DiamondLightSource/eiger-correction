@@ -31,6 +31,7 @@ This writes the following to the output directory:
 ```text
 detector_corrections.h5   # detector calibration
 pattern.h5                # final integrated pattern
+reduced_pattern.h5        # the same pattern for PDF backends (reduced pattern contract)
 pattern_tth.xy            # two-column 2theta (degrees) / intensity
 pattern_q.xy              # two-column Q (angstrom^-1) / intensity
 angle_grouping.jpg
@@ -60,6 +61,7 @@ eiger-correction /dls/i15-1/data/2026/cm44163-5/i15-1-102108.nxs --output-dir /s
 
 ```text
 patterns.h5               # all points: 2D summary entry + one NXentry per point
+reduced_pattern.h5        # every processed point, for PDF backends (reduced pattern contract)
 point_01_50C_tth.xy       # per-point two-column 2theta / intensity
 point_01_50C_q.xy         # per-point two-column Q / intensity
 point_02_100C_tth.xy
@@ -184,7 +186,7 @@ them. If the detector file is absent, frames are read from
 | Overlap fractional floor | 0.003 | `--overlap-floor` |
 | Diagnostic scattering interval | 30–80° | `--diagnostic-range LOW HIGH` |
 | Independent validation | One held-out detector fold | `--validation basic\|holdout\|full` |
-| Polarization factor | 0.95 | `--polarization` |
+| Polarization factor | 0.95, the I15-1 value at 76.69 keV; warns at other energies | `--polarization` |
 | CdTe density | 6.2 g/cm³ | `--density` |
 | JPEG resolution | 140 dpi | `--jpeg-dpi` |
 
@@ -243,6 +245,15 @@ Every run directory contains:
 	intensity, conditional Poisson sigma,
 	signal/normalization/variance/pixel-weight accumulators per position and merged,
 	fit-range flags, angles, I0, gains and applied corrections.
+- **Reduced pattern** (`reduced_pattern.h5`): what PDF backends (vaxadium,
+	pdfgetx3, ...) read, in the `i15-1-reduced-pattern` layout
+	(`i15_1_processing_configuration.reduced_pattern`, specified in that package's
+	`docs/reduced-pattern.md`). One entry per pattern: the merged 2theta intensity and
+	sigma, the wavelength, the azimuthal wedge in lab terms (φ_max about the vertical
+	plane, up/down), what was already corrected (`applied`: polarisation factor,
+	absolute solid angle, I0, CdTe efficiency model) so no backend corrects twice,
+	the data point's setpoint and measured value, and provenance. It is read back
+	with the reference reader before the run completes.
 - **Two-column XY** (`pattern_tth.xy`, `pattern_q.xy`): 2theta degrees or Q (Å⁻¹)
   and intensity, ten significant digits, no header line;
 	unsupported bins are omitted, not filled or interpolated.

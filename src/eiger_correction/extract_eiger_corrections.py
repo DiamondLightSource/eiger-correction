@@ -22,7 +22,7 @@ import h5py
 import numpy as np
 from numpy.typing import NDArray
 
-from eiger_correction import detector_health
+from eiger_correction import __version__, detector_health, reduced
 from eiger_correction.eiger_report import write_markdown_report
 
 if TYPE_CHECKING:
@@ -248,7 +248,17 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help="Detector-health warning-level TOML (default: packaged table)",
     )
-    result.add_argument("--polarization", type=float, default=0.95)
+    result.add_argument(
+        "--polarization",
+        type=float,
+        default=None,
+        help=(
+            "Degree of linear polarisation f (pyFAI's polarisation factor), an "
+            f"instrument property; default {DEFAULT_POLARIZATION} (I15-1 at "
+            f"{DEFAULT_POLARIZATION_ENERGY_KEV} keV). Give it explicitly at "
+            "other energies"
+        ),
+    )
     result.add_argument(
         "--density", type=float, default=6.2, help="CdTe density in g/cm^3"
     )
@@ -407,10 +417,40 @@ def check_arguments(args: argparse.Namespace) -> None:
         raise ValueError("max_bad_pixel_fraction must be in (0, 1]")
     if args.q_max is not None and (not np.isfinite(args.q_max) or args.q_max <= 0):
         raise ValueError("q_max must be None or finite and positive (A^-1)")
-    if not np.isfinite(args.polarization) or not -1 <= args.polarization <= 1:
+    if args.polarization is not None and (
+        not np.isfinite(args.polarization) or not -1 <= args.polarization <= 1
+    ):
         raise ValueError("polarization must be finite and in [-1, 1]")
     if not 16 <= radial_bins(tuple(args.fit_q_range), args.q_step_size) <= 65535:
         raise ValueError("Fit Q range and q_step_size must produce 16..65535 bins")
+
+
+#: The polarisation factor used when none is given, and the energy it is for
+DEFAULT_POLARIZATION = 0.95
+DEFAULT_POLARIZATION_ENERGY_KEV = 76.69
+
+
+def resolve_polarization(
+    given: float | None, energy_kev: float
+) -> tuple[float, str, str | None]:
+    """The polarisation factor f, where it came from, and a warning if any.
+
+    f is an instrument property, used once and identically by the reduction,
+    the simulation and every PDF backend (vaxadium plan decision 10). In order:
+    the argument, then the default for I15-1 at 76.69 keV. (Reading it from
+    the scan's NeXus metadata waits on an agreed field.) The default at
+    another energy is reported, since f depends on energy.
+    """
+    if given is not None:
+        return float(given), "argument", None
+    warning = None
+    if abs(energy_kev - DEFAULT_POLARIZATION_ENERGY_KEV) > 0.5:
+        warning = (
+            f"polarization factor defaulted to {DEFAULT_POLARIZATION}, the value "
+            f"for {DEFAULT_POLARIZATION_ENERGY_KEV} keV, but the beam is at "
+            f"{energy_kev:.2f} keV; give --polarization for this energy"
+        )
+    return DEFAULT_POLARIZATION, "default", warning
 
 
 def radial_bins(limits: tuple[float, float], step: float) -> int:
@@ -1503,6 +1543,23 @@ def reconcile_energies(
     return raw
 
 
+def write_reduced_pattern(
+    record: RunRecord, directory: Path, source: Path, raw: Any
+) -> None:
+    """The reduced pattern contract that PDF backends read (reduced.py)"""
+    with record.stage("reduced_pattern"):
+        provenance = {
+            "producer": "eiger-correction",
+            "producer_version": __version__,
+            "source_scan": str(raw.path),
+            "geometry_source": str(record.data["inputs"].get("geometry_source", "")),
+            "polarization_source": record.data["polarization"]["source"],
+            "converted_from": source.name,
+        }
+        count = reduced.write(source, directory / reduced.FILENAME, provenance)
+        record.data["reduced_pattern"] = {"file": reduced.FILENAME, "patterns": count}
+
+
 def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> None:
     # Register compressed detector filters and import scientific libraries inside
     # the captured run, so library messages/warnings go to run.log as well.
@@ -1519,6 +1576,13 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
             raw, geometry, geometry_provenance["geometry_source"], record
         )
         q_max, q_max_source = resolve_q_max(args.scan, args.q_max)
+        factor, source, warning = resolve_polarization(
+            args.polarization, raw.energy_kev
+        )
+        args.polarization = factor
+        record.data["polarization"] = {"factor": factor, "source": source}
+        if warning:
+            record.data["warnings"].append(warning)
         record.data["detector_health_thresholds"] = detector_health.resolve_thresholds(
             raw.energy_kev,
             args.max_pixel_gain_sigma,
@@ -1641,9 +1705,11 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                 record, record.data, directory, directory, directory / "pattern.h5"
             ),
         )
+        write_reduced_pattern(record, directory, directory / "pattern.h5", raw)
         record.data["outputs"] = {
             "calibration": record.data["outputs"]["calibration"],
             "pattern": "pattern.h5",
+            "reduced_pattern": reduced.FILENAME,
             **{
                 key: value
                 for key, value in record.data["outputs"].items()
@@ -1721,5 +1787,7 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
         record.data["stacked_patterns"] = write_stacked_summary(
             combined, points, skipped
         )
+    write_reduced_pattern(record, directory, combined, raw)
+    outputs["reduced_pattern"] = reduced.FILENAME
     outputs["log"] = "run.log"
     record.data["outputs"] = outputs

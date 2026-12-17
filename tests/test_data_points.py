@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 
 import h5py
 import numpy as np
+from i15_1_processing_configuration import reduced_pattern as contract
 
 import eiger_correction.__main__ as cli_main
 import eiger_correction.eiger_workflow as workflow
@@ -204,6 +205,18 @@ class MultiPointExtractionTests(synthetic.TemporaryCase):
         self.assertFalse((directory / "pattern.h5").exists())
         self.assertFalse(list(directory.glob(".grouped_*")))
         self.assertFalse(list(directory.glob(".pattern_*")))
+        # the contract PDF backends read: one entry per processed point
+        patterns = contract.read(directory / "reduced_pattern.h5")
+        self.assertEqual([p.label for p in patterns], labels)
+        self.assertEqual([p.setpoint for p in patterns], [(50.0, "C"), (100.0, "C")])
+        self.assertEqual(report["outputs"]["reduced_pattern"], "reduced_pattern.h5")
+        self.assertEqual(report["reduced_pattern"]["patterns"], 2)
+        with h5py.File(directory / "patterns.h5", "r") as target:
+            for p in patterns:
+                np.testing.assert_array_equal(
+                    p.intensity,
+                    h5_dataset(target, f"{p.label}/merged_2theta/intensity")[()],
+                )
         with h5py.File(directory / "patterns.h5", "r") as target:
             self.assertEqual(sorted(target), [*labels, "summary"])
             self.assertEqual(target.attrs["default"], "summary")
@@ -358,6 +371,8 @@ class MultiPointExtractionTests(synthetic.TemporaryCase):
         self.assertTrue((directory / labels[1]).is_dir())
         self.assertFalse(list(directory.glob("point_01_50C_*.xy")))
         self.assertEqual(report["stacked_patterns"]["skipped_points"], [labels[0]])
+        reduced = contract.read(directory / "reduced_pattern.h5")
+        self.assertEqual([p.label for p in reduced], [labels[1]])
         with h5py.File(directory / "patterns.h5", "r") as target:
             self.assertEqual(sorted(target), [labels[1], "summary"])
             self.assertEqual(target.attrs["default"], "summary")

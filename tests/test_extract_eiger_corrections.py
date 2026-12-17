@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import h5py
 import numpy as np
+from i15_1_processing_configuration import reduced_pattern as contract
 
 import eiger_correction.__main__ as cli_main
 import eiger_correction.eiger_diagnostics as diagnostics
@@ -1242,6 +1243,25 @@ class SyntheticExtractionTests(TemporaryCase):
         self.assert_exports(directory, code, unity, fit)
         report = strict_json(directory / "report.json")
         self.assertEqual(report["inputs"]["geometry_source"], "nexus")
+        self.assertEqual(report["polarization"], {"factor": 0.95, "source": "default"})
+        (pattern,) = contract.read(directory / "reduced_pattern.h5")
+        with h5py.File(directory / "pattern.h5", "r") as target:
+            group = h5_group(target, "entry/merged_2theta")
+            np.testing.assert_array_equal(
+                pattern.intensity, h5_dataset(group, "intensity")[()]
+            )
+            np.testing.assert_array_equal(
+                pattern.two_theta, h5_dataset(group, "two_theta_deg")[()]
+            )
+        self.assertEqual((pattern.phi_max, pattern.side), (22.5, "up"))
+        self.assertEqual(pattern.applied.polarization_factor, 0.95)
+        self.assertTrue(pattern.applied.solid_angle and pattern.applied.monitor)
+        efficiency = pattern.applied.detector_efficiency
+        assert efficiency is not None
+        self.assertEqual(efficiency.cross_section, "total")
+        self.assertEqual(pattern.provenance["producer"], "eiger-correction")
+        self.assertEqual(pattern.provenance["polarization_source"], "default")
+        self.assertEqual(pattern.provenance["geometry_source"], "nexus")
         self.assertIn(
             "/entry/plan_metadata/geometry_calibration",
             (directory / "report.md").read_text(),
@@ -1269,6 +1289,8 @@ class SyntheticExtractionTests(TemporaryCase):
             writer = stack.enter_context(
                 patch.object(workflow, "save_processed", side_effect=save_theta)
             )
+            # the stand-in pattern.h5 has no physical corrections to convert
+            stack.enter_context(patch.object(cli.reduced, "write", return_value=1))
             code = cli_main.main(
                 self.argv(
                     directory,
