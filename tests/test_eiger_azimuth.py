@@ -240,7 +240,7 @@ class AzimuthTests(unittest.TestCase):
             "material": "CdTe",
             "orientation": 2,
             "polarization_factor": 0.95,
-            "density_g_cm3": 6.2,
+            "density_g_cm3": 5.85,
             "normal_transmission": 0.1,
         }
         for settings, expected in (

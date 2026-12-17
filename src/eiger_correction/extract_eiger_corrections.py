@@ -23,6 +23,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from eiger_correction import __version__, detector_health, reduced
+from eiger_correction.constants import CDTE_DENSITY_G_CM3
 from eiger_correction.eiger_report import write_markdown_report
 
 if TYPE_CHECKING:
@@ -260,7 +261,10 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     result.add_argument(
-        "--density", type=float, default=6.2, help="CdTe density in g/cm^3"
+        "--density",
+        type=float,
+        default=CDTE_DENSITY_G_CM3,
+        help=f"CdTe density in g/cm^3 (default {CDTE_DENSITY_G_CM3})",
     )
     result.add_argument("--overlap-min-pixels", type=float, default=100.0)
     result.add_argument("--overlap-min-bins", type=int, default=20)

@@ -852,7 +852,7 @@ class SyntheticExtractionTests(TemporaryCase):
         model = stub(
             config={},
             polarization=0.95,
-            density=6.2,
+            density=5.85,
             energy=76.0,
             thickness=0.00075,
             material="CdTe",
