@@ -18,6 +18,8 @@ from pyFAI.containers import Integrate1dResult
 from pyFAI.goniometer import Goniometer
 from pyFAI.integrator.azimuthal import AzimuthalIntegrator
 
+from eiger_correction.constants import CDTE_DENSITY_G_CM3
+
 SCHEMA = "eiger_joint_calibration_v1"
 METHOD = ("bbox", "csr", "cython")
 UNCERTAINTY = (
@@ -509,7 +511,7 @@ class PhysicalModel:
         geometry_config: Mapping[str, Any],
         scan: Scan,
         polarization: float = 0.95,
-        density: float = 6.2,
+        density: float = CDTE_DENSITY_G_CM3,
         azimuth_range: ArrayLike | None = None,
     ) -> None:
         self.azimuth_range = validate_azimuth_range(azimuth_range)

@@ -187,7 +187,7 @@ them. If the detector file is absent, frames are read from
 | Diagnostic scattering interval | 30–80° | `--diagnostic-range LOW HIGH` |
 | Independent validation | One held-out detector fold | `--validation basic\|holdout\|full` |
 | Polarization factor | 0.95, the I15-1 value at 76.69 keV; warns at other energies | `--polarization` |
-| CdTe density | 6.2 g/cm³ | `--density` |
+| CdTe density | 5.85 g/cm³ | `--density` |
 | JPEG resolution | 140 dpi | `--jpeg-dpi` |
 
 ### Detector health
