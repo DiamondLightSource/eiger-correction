@@ -3,6 +3,7 @@
 import json
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 import numpy as np
 
@@ -216,6 +217,30 @@ class RefinePositionScalesTests(unittest.TestCase):
             strong["frame_gains"], exact["frame_gains"], rtol=1e-3
         )
 
+    def test_overlaps_without_signal_give_no_edge(self):
+        group, _, _ = make_group([1.0, 1.0], [(0, 40)] * 2, bins=40)
+        group["per_frame"][:, 0] = 0.0  # bins shared, but nothing counted
+        result = workflow.refine_position_scales(group)
+        self.assertEqual(result["n_edges"], 0)
+        self.assertEqual(result["n_components"], 2)
+
+    def test_an_overflowing_variance_is_refused(self):
+        group, _, _ = make_group([1.0, 1.0], [(0, 40)] * 2, bins=40)
+        group["per_frame"][:, 2] = 1e308
+        with self.assertRaisesRegex(ValueError, "edge weight"):
+            workflow.refine_position_scales(group)
+
+    def test_a_rank_deficient_solve_is_refused_without_the_prior(self):
+        group, _, _ = make_group()
+        solve = np.linalg.lstsq
+        with patch.object(
+            workflow.np.linalg,
+            "lstsq",
+            side_effect=lambda *a, **k: (*solve(*a, **k)[:2], 1, None),
+        ):
+            with self.assertRaisesRegex(ValueError, "rank deficient"):
+                workflow.refine_position_scales(group, prior_sigma=None)
+
     def test_no_edges_at_all_gives_unit_gains_with_the_prior(self):
         group, _, _ = make_group(coverage=[(0, 40), (40, 80), (80, 120), (120, 160)])
         result = workflow.refine_position_scales(group)
@@ -250,6 +275,7 @@ class RefinePositionScalesTests(unittest.TestCase):
             "minimum_pixel_weight": [0, -1, np.nan, np.inf, True, "100", [100]],
             "minimum_overlap_bins": [0, -1, 1.5, 20.0, np.nan, True, "20"],
             "fractional_floor": [0, -1, np.nan, np.inf, True, "0.003", 1e-200, 1e200],
+            "prior_sigma": [0, -1, np.nan, np.inf],
         }.items():
             for value in values:
                 with (
