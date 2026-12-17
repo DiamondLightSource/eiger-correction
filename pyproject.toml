@@ -22,6 +22,7 @@ dependencies = [
     "hdf5plugin",
     "papermill",
     "ipykernel>=7.4.0",
+    "i15-1-processing-configuration",
 ] # Add project dependencies here, e.g. ["click", "numpy"]
 
 dynamic = ["version"]
@@ -54,6 +55,12 @@ name = "Richard Dixey"
 [[project.authors]]
 email = "dean.keeble@diamond.ac.uk"
 name = "Dean Keeble"
+
+[tool.uv.sources]
+# The reduced pattern contract's reference implementation, shared with the PDF
+# backends (vaxadium plan §2.2). Pinned; it lives in the vaxadium repository
+# until it moves to its own.
+i15-1-processing-configuration = { git = "https://github.com/DiamondLightSource/vaxadium", subdirectory = "packages/i15-1-processing-configuration", rev = "72e859d50ffc7b4fe746f4cd219a9ffc41d27106" }
 
 [tool.uv]
 # Minimum uv to fix eMudhra CA cert incident (see discuss.python.org/t/109576)
