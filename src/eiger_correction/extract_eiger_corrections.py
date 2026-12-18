@@ -1602,10 +1602,12 @@ def reconcile_energies(
 ) -> Scan:
     """Warn when the recorded incident energies disagree; never block processing.
 
-    Up to three sources: the EIGER metadata energy (used for sensor absorption),
-    the NeXus geometry wavelength, and an explicit --geometry wavelength. An
-    explicit file is the user's deliberate choice, so
-    its wavelength is used for integration even if the NeXus energy is wrong.
+    Up to three sources: the EIGER metadata energy (the detector's own setting,
+    for its threshold and flatfield), the NeXus geometry wavelength, and an
+    explicit --geometry wavelength. The geometry's wavelength (an explicit
+    file's, as the user's deliberate choice) is the photons' energy: it is used
+    for integration and for everything physical (sensor absorption, the
+    polarisation default, the detector-health band).
     A wrong EIGER energy compromises the detector's own calibration and cannot
     be repaired here, but integration still runs, with a warning.
     """
@@ -1630,9 +1632,9 @@ def reconcile_energies(
         used = "--geometry file" if "geometry_file" in energies else "NeXus geometry"
         record.data["warnings"].append(
             f"Incident energies disagree by more than {ENERGY_RTOL:.1%}: {listed}. "
-            f"Integration uses the {used} wavelength; sensor absorption uses "
-            "the EIGER energy. If the EIGER energy is wrong, its threshold and "
-            "flatfield were set for the wrong energy."
+            f"Integration and sensor absorption use the {used} wavelength. If "
+            "the EIGER energy is wrong, its threshold and flatfield were set for "
+            "the wrong energy."
         )
     return raw
 
@@ -1678,14 +1680,14 @@ def extract(args: argparse.Namespace, directory: Path, record: RunRecord) -> Non
                 "leave out simulated photons the detector did not count"
             )
         factor, source, warning = resolve_polarization(
-            args.polarization, raw.energy_kev
+            args.polarization, workflow.beam_energy_kev(raw)
         )
         args.polarization = factor
         record.data["polarization"] = {"factor": factor, "source": source}
         if warning:
             record.data["warnings"].append(warning)
         record.data["detector_health_thresholds"] = detector_health.resolve_thresholds(
-            raw.energy_kev,
+            workflow.beam_energy_kev(raw),
             args.max_pixel_gain_sigma,
             args.max_large_gain_pixels,
             args.health_config,

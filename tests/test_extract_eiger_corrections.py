@@ -489,7 +489,10 @@ class GeometryInputTests(TemporaryCase):
         (message,) = data["warnings"]
         self.assertIn("NeXus geometry 12.3984 keV", message)
         self.assertIn("--geometry file 24.7968 keV", message)
-        self.assertIn("uses the --geometry file wavelength", message)
+        self.assertIn(
+            "Integration and sensor absorption use the --geometry file wavelength",
+            message,
+        )
         # Wrong EIGER energy only: warn but do not change the scan.
         for source, geometry in (("nexus", {}), ("file", {"wavelength": one})):
             with self.subTest(source=source):

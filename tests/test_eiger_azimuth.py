@@ -303,7 +303,9 @@ class AzimuthTests(unittest.TestCase):
             orientation=2,
         )
         physical = {
-            "energy_kev": 80.0,
+            # the photons' energy, from the wavelength (the scan's 80 keV is
+            # the detector's own setting)
+            "energy_kev": 12.398419843320026 / 0.1,
             "sensor_thickness_m": 0.001,
             "wavelength_m": 1e-11,
             "material": "CdTe",
