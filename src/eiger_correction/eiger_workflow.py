@@ -55,6 +55,10 @@ def _text(value: object) -> str:
     return value.decode() if isinstance(value, bytes) else str(value)
 
 
+#: hc (keV Å), to convert a wavelength to a photon energy
+HC_KEV_ANGSTROM = 12.398419843320026
+
+
 @dataclass
 class Scan:
     path: Path
@@ -77,6 +81,13 @@ class Scan:
     # The detector's lower energy threshold (keV): photons below it are not
     # counted. None when the metadata does not record it.
     threshold_kev: float | None = None
+
+
+def beam_energy_kev(scan: Scan) -> float:
+    """The photon energy (keV), from the wavelength the geometry was calibrated
+    with and integration uses; ``scan.energy_kev`` is the detector's own
+    setting, for its threshold and flatfield"""
+    return HC_KEV_ANGSTROM / (scan.wavelength_m * 1e10)
 
 
 #: The lower energy threshold in the detector metadata file (eV)
@@ -547,7 +558,8 @@ class PhysicalModel:
         self.shape = scan.shape
         self.polarization = polarization
         self.density = density
-        self.energy = scan.energy_kev
+        # sensor absorption at the photons' energy, the geometry's wavelength
+        self.energy = beam_energy_kev(scan)
         self.thickness = scan.thickness_m
         self.material = scan.material
         self.mu = xraylib.CS_Total_CP(self.material, self.energy) * density
@@ -1741,7 +1753,7 @@ def load_calibration(path: str | Path) -> Payload:
 def model_for_processing(scan: Scan, calibration: Mapping[str, Any]) -> PhysicalModel:
     physical = calibration["physical"]
     for name, actual in (
-        ("energy_kev", scan.energy_kev),
+        ("energy_kev", beam_energy_kev(scan)),
         ("sensor_thickness_m", scan.thickness_m),
         ("wavelength_m", scan.wavelength_m),
     ):

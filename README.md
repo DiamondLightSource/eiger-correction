@@ -144,8 +144,11 @@ JSON requires an explicit file. An override's wavelength is always used for
 integration, so data with a wrongly recorded NeXus energy can still be
 processed. The EIGER metadata energy, the NeXus geometry energy and any override
 energy are recorded in the report (`incident_energies_kev`), and the run warns
-if they differ by more than 0.1%; it never stops for this. Sensor absorption
-always uses the EIGER energy. A wrong EIGER energy means
+if they differ by more than 0.1%; it never stops for this. The geometry's
+wavelength (the override's, if given) is the photons' energy everywhere:
+integration, sensor absorption, the polarisation default and the
+detector-health band. The EIGER energy is only the detector's own setting. A
+wrong EIGER energy means
 its threshold and flatfield were set for the wrong energy, which cannot be
 corrected here. Other geometry compatibility checks, such as detector
 orientation, still apply.
